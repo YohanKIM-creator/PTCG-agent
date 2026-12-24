@@ -1,0 +1,14 @@
+daily_prefix: kaggle/the-pokemon-company-ptcg-ai-battle-challenge-playground-episodes-
+output_dir: data/raw/playground
+manifest_path: data/raw/playground/collected_manifest.csv
+
+start_date: "2026-12-20"
+end_date: "2026-12-21"
+
+min_rating: 1200.0
+max_per_day: null
+require_both: true
+
+hydra:
+  job:
+    chdir: false
