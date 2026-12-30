@@ -1,0 +1,27 @@
+manifest_path: data/raw/playground/collected_manifest.csv
+output_dir: data/processed/playground
+
+val_ratio: 0.05
+seed: 67
+max_episodes: null
+
+shard_max_steps: 50000
+num_workers: 2
+compress: true
+
+parser:
+  max_bench: 8
+  max_hand: 24
+  max_discard: 60
+  max_unique_deck: 32
+  max_opp_events: 16
+  max_energy_types: 12
+  max_action_len: 4
+  add_pass_option: true
+  skip_non_done: true
+  hp_scale: 400.0
+  turn_scale: 30.0
+
+hydra:
+  job:
+    chdir: false
