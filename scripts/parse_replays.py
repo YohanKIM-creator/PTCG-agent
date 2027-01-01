@@ -27,7 +27,7 @@ import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
 
-from src.datasets.parser import (
+from ptcg.datasets.parser import (
     ParsedTrajectory,
     ParserConfig,
     load_replay_file,
@@ -235,7 +235,7 @@ def split_manifest(df: pd.DataFrame, val_ratio: float, seed: int) -> tuple[list[
         
     
 
-@hydra.main(config_path="../src/configs", config_name="parse", version_base=None)    
+@hydra.main(config_path="../ptcg/configs", config_name="parse", version_base=None)    
 def main(cfg: DictConfig):
     manifest_path = Path(cfg.manifest_path)
     output_dir = Path(cfg.output_dir)

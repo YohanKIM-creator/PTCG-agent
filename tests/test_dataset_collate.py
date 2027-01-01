@@ -9,20 +9,20 @@ import unittest
 import numpy as np
 
 from scripts.parse_replays import save_shard
-from src.datasets.collate import (
+from ptcg.datasets.collate import (
     BCCollator,
     OPT_DST_SLOT_COL,
     OPT_SRC_SLOT_COL,
     collate_encoded_steps,
 )
-from src.datasets.dataset import (
+from ptcg.datasets.dataset import (
     BCDatasetConfig,
     OBS_FIELDS,
     ShardAwareBatchSampler,
     ShardDataset,
     iter_batches,
 )
-from src.datasets.parser import (
+from ptcg.datasets.parser import (
     NUM_EVENT_FIELDS,
     NUM_GLOBAL_CATS,
     NUM_GLOBAL_SCALARS,

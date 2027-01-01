@@ -81,7 +81,7 @@ def filter_day_replays(
         for row in df.itertuples(index=False)
     ]
 
-@hydra.main(config_path="../src/configs", config_name="collect")
+@hydra.main(config_path="../ptcg/configs", config_name="collect", version_base=None)
 def main(cfg: DictConfig):
     load_dotenv()
 

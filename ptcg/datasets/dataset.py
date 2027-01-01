@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from src.datasets.parser import ParserConfig
+from ptcg.datasets.parser import ParserConfig
 
 OBS_FIELDS: tuple[str, ...] = (
     "global_scalars",

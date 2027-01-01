@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from src.datasets.parser import EncodedStep, NUM_OPT_CATS
+from ptcg.datasets.parser import EncodedStep, NUM_OPT_CATS
 
 OBS_FLOAT_FIELDS: tuple[str, ...] = (
     "global_scalars",
