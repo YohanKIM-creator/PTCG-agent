@@ -26,7 +26,7 @@ class SelectType(IntEnum):
     ATTACHED_CARD = 2
     ENERGY = 4
     SKILL = 5
-    COUNT = 8 # ?
+    COUNT = 8 # Choose number (for example how many cards to draw)
     YES_NO = 9 # Go first or second
 
 class OptionType(IntEnum):
@@ -39,7 +39,7 @@ class OptionType(IntEnum):
     PLAY = 7
     ATTACH = 8
     EVOLVE = 9
-    ABILITY = 10 # ? Difference between ability and skill ?
+    ABILITY = 10
     RETREAT = 12
     ATTACK = 13
     END = 14
@@ -172,7 +172,7 @@ def load_replay_file(path: str | Path, drop_visualize: bool = True) -> dict[str,
         # t -- step num in replay; p -- binary player index
         # steps[t][p] -- dict with 6 keys :
         # STATUS : ACTIVE | INACTIVE | DONE
-        # action : list[int]
+        # action : list[int] | dict[str, list[Any]]
         # reward : int
         # visualize : null, info : empty dict <- we don't need this
         # observation : dict, observation.keys = ["current", "select", "logs", "search_begin_input", "remainingOverageTime", "step"]
@@ -183,7 +183,7 @@ def load_replay_file(path: str | Path, drop_visualize: bool = True) -> dict[str,
 def fill_log_event(log: dict[str, Any], row: np.ndarray):
     row[0] = log["type"] + 1  # 0 reserved for padding
     row[1] = log.get("cardId") or log.get("cardIdActive") or 0 # depends on what does opponent: Attach energy -> cardId; Switch pokemon -> cardIdActive; Draw card -> 0
-    row[2] = log.get("cardIdTarget") or log.get("cardIdBench") or log.get("cardIdAfter") or 0 # Attach -> cardIdTarget, Switch -> cardIdBench; MoveAttached energy -> cardIdAfter
+    row[2] = log.get("cardIdTarget") or log.get("cardIdBench") or log.get   ("cardIdAfter") or 0 # Attach -> cardIdTarget, Switch -> cardIdBench; MoveAttached energy -> cardIdAfter
     # Values from AreaType for row[3] and row[4]
     row[3] = log.get("fromArea", 0) # MoveCard
     row[4] = log.get("toArea", 0) # MoveCard
@@ -691,6 +691,9 @@ def infer_round_rewards(
 #   effect, contextCard : Card | None -- card triggering / tied to this prompt (e.g. Ultra Ball)
 #   deck : list[Card] | None -- own deck cards (non-null only during deck-search prompts; AreaType.DECK)
 #   remainDamageCounter, remainEnergyCost : int -- remaining counters/energy in multi-step prompts
+def _unwrap_action(action: list[int] | dict[str, Any]) -> list[int]:
+    return action["action"] if isinstance(action, dict) else action
+
 def parse_replay(
     replay: dict[str, Any],
     cfg: ParserConfig = ParserConfig(),
@@ -702,7 +705,7 @@ def parse_replay(
     steps = replay["steps"]
     final_rewards = replay["rewards"]
     ep_id = str(replay["info"]["EpisodeId"])
-    decks = [np.asarray(steps[1][player_id]["action"], dtype=np.int16) for player_id in (0, 1)]
+    decks = [np.asarray(_unwrap_action(steps[1][player_id]["action"]), dtype=np.int16) for player_id in (0, 1)]
 
     # Pass 1: group (obs, action) by (player_id, round)
     # (player_id, round_num) -> list of (obs, action)
@@ -716,7 +719,7 @@ def parse_replay(
 
         obs = step[player_id]["observation"]
         current = obs["current"]
-        action = steps[t + 1][player_id]["action"]
+        action = _unwrap_action(steps[t + 1][player_id]["action"])
 
         round_id = current["round"]
         if round_id not in round_wins:
