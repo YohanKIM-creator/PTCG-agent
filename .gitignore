@@ -28,5 +28,5 @@ checkpoints/
 *.tar.gz
 
 # Datasets & parsed shards
-data/
+/data/
 *.npz

@@ -1,0 +1,51 @@
+data_dir: data/processed/playground
+max_options: 64              # 64 (power of 2, drops ~0.001% steps) or 80 (0% loss)
+batch_size: 256
+val_batch_size: 256
+seed: 67
+
+train_dataset:
+  data_dir: ${..data_dir}
+  split: train
+  max_options: ${..max_options}
+  min_score: 1200.0
+  avg_score: null
+  only_winners: false        # true enables winner-filtered BC
+  winner_metric: round       # round | match
+  skip_single_option: true   # skip forced 1-option steps on train
+  max_cached_shards: 128
+
+val_dataset:
+  data_dir: ${..data_dir}
+  split: val
+  max_options: ${..max_options}
+  min_score: 1200.0
+  avg_score: null
+  only_winners: false
+  winner_metric: round
+  skip_single_option: false  # evaluate all steps on val (filterable via has_choice_mask)
+  max_cached_shards: 64
+
+train_sampler:
+  batch_size: ${..batch_size}
+  window_shards: null        # defaults to min(max_cached_shards, num_shards)
+  shuffle: true
+  drop_last: true            # static batch size for jax.jit
+  seed: ${..seed}
+
+val_sampler:
+  batch_size: ${..val_batch_size}
+  window_shards: null
+  shuffle: false
+  drop_last: false           # keep tail batch; val_collator pads it with batch_mask
+  seed: ${..seed}
+
+train_collator:
+  max_options: ${..max_options}
+  pad_to_batch_size: null
+  shift_option_slots: true   # shift valid src_slot/dst_slot by +1 (-1 -> 0)
+
+val_collator:
+  max_options: ${..max_options}
+  pad_to_batch_size: ${..val_batch_size}  # avoid XLA recompilation on tail batch
+  shift_option_slots: true
