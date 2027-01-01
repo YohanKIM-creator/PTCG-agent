@@ -1,1 +1,5 @@
 # Card Battle environment config
+env_name: cabt
+max_options: 64
+deck_paths: null
+debug: false

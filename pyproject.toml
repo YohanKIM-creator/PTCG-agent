@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ptcg"
+version = "0.1.0"
+description = "RL / Behavioral Cloning agent for the Pokemon TCG AI Battle Challenge"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "hydra-core>=1.3",
+    "omegaconf>=2.3",
+    "tqdm>=4.66",
+    "python-dotenv>=1.0",
+    "jax>=0.4.30",
+    "flax>=0.10.0",
+    "optax>=0.2.3",
+    "orbax-checkpoint>=0.6.0",
+]
+
+[project.optional-dependencies]
+cuda12 = [
+    "jax[cuda12]>=0.4.30",
+]
+logger = [ 
+    "comet-ml>=3.40",
+]
+data = [
+    "kaggle>=1.6",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.setuptools.packages.find] 
+include = ["ptcg*"]
+
+[tool.pytest.ini_options] 
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint] 
+select = ["E", "F", "I", "UP"]                                                                          
+ignore = ["E501"]

@@ -1,0 +1,15 @@
+defaults:
+  - data: bc
+  - model: baseline
+  - train: bc
+  - env: cabt
+  - logger: local
+  - _self_
+
+seed: 67
+run_name: baseline
+output_dir: outputs/${run_name}
+
+hydra:
+  job:
+    chdir: false

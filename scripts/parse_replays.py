@@ -12,12 +12,11 @@ Output directory layout under ``output_dir``::
     └── metadata.json
 """
 
-from collections.abc import Iterator
-from concurrent.futures import ProcessPoolExecutor
-
-from dataclasses import asdict
 import json
 import logging
+from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -27,12 +26,7 @@ import pandas as pd
 from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
 
-from ptcg.datasets.parser import (
-    ParsedTrajectory,
-    ParserConfig,
-    load_replay_file,
-    parse_replay
-)
+from ptcg.datasets.parser import ParsedTrajectory, ParserConfig, load_replay_file, parse_replay
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +47,13 @@ STEP_ARRAY_FIELDS = (
     "deck_card_counts",
     "opp_events",
     "opp_event_lens",
+    "opp_known_hand_ids",
+    "opp_known_hand_meta",
+    "opp_known_hand_lens",
+    "priv_opp_hand_ids",
+    "priv_opp_hand_lens",
+    "priv_opp_deck_ids",
+    "priv_opp_deck_counts",
     "min_counts",
     "max_counts",
     "action_indices",

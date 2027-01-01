@@ -1,0 +1,30 @@
+# BaselinePolicyValueNet configuration (matches docs/assets/baseline_architecture.png)
+name: baseline
+card_vocab_size: 2048
+attack_vocab_size: 2048
+select_type_vocab_size: 12
+select_context_vocab_size: 64
+option_type_vocab_size: 20
+area_vocab_size: 16
+slot_vocab_size: 64
+energy_type_vocab_size: 16
+log_type_vocab_size: 32
+
+d_model: 256
+card_emb_dim: 64
+attack_emb_dim: 32
+small_emb_dim: 16
+zone_dim: 128
+trunk_layers: 2
+dropout_rate: 0.1
+option_scorer: mlp        # dot | mlp | attn_mlp
+option_attn_heads: 4
+opp_event_value_scale: 400.0
+
+# Ablation toggles
+use_board: true
+use_hand: true
+use_discards: true
+use_deck_tracker: true
+use_opp_events: true
+share_card_embedding: true

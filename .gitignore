@@ -1,10 +1,32 @@
+# Python & packaging
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
+venv/
 .env
+
+# Tooling & IDE caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.DS_Store
+
+# Training outputs, checkpoints & logs
 outputs/
 multirun/
 .cometml-runs/
-data/
+checkpoints/
 *.pt
 *.ckpt
+*.msgpack
+*.orbax-checkpoint*
+*.log
+*.tar.gz
+
+# Datasets & parsed shards
+data/
+*.npz

@@ -14,7 +14,8 @@ parser:
   max_hand: 24
   max_discard: 60
   max_unique_deck: 32
-  max_opp_events: 16
+  max_opp_events: 24
+  max_opp_known_hand: 8
   max_energy_types: 12
   max_action_len: 4
   add_pass_option: true

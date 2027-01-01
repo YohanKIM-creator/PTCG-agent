@@ -1,9 +1,9 @@
 """PyTorch-free, pure-NumPy dataset and shard-aware sampler for BC training."""
 
+import json
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-import json
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,8 +27,24 @@ OBS_FIELDS: tuple[str, ...] = (
     "deck_card_counts",
     "opp_events",
     "opp_event_lens",
+    "opp_known_hand_ids",
+    "opp_known_hand_meta",
+    "opp_known_hand_lens",
     "min_counts",
     "max_counts",
+)
+
+OPTIONAL_SHARD_FIELDS: tuple[str, ...] = (
+    "opp_known_hand_ids",
+    "opp_known_hand_meta",
+    "opp_known_hand_lens",
+)
+
+PRIV_FIELDS: tuple[str, ...] = (
+    "priv_opp_hand_ids",
+    "priv_opp_hand_lens",
+    "priv_opp_deck_ids",
+    "priv_opp_deck_counts",
 )
 
 SHARD_LOAD_FIELDS: tuple[str, ...] = OBS_FIELDS + (
@@ -203,7 +219,16 @@ class ShardDataset:
             return self._cache[shard_id]
 
         with np.load(self.shard_paths[shard_id]) as z:
-            shard = {k: z[k] for k in SHARD_LOAD_FIELDS}
+            avail = set(z.files)
+            shard = {}
+            for k in SHARD_LOAD_FIELDS:
+                if k in avail:
+                    shard[k] = z[k]
+                elif k not in OPTIONAL_SHARD_FIELDS:
+                    raise KeyError(f"Missing required field {k!r} in {self.shard_paths[shard_id]}")
+            for k in PRIV_FIELDS:
+                if k in avail:
+                    shard[k] = z[k]
 
         self._cache[shard_id] = shard
         if len(self._cache) > self.cfg.max_cached_shards:
@@ -224,16 +249,19 @@ class ShardDataset:
         t = int(self._local_steps[idx])
         shard = self._load_shard(shard_id)
 
-        obs = {k: shard[k][t] for k in OBS_FIELDS}
+        obs = {k: shard[k][t] for k in OBS_FIELDS if k in shard}
         lo = int(shard["option_offsets"][t])
         hi = int(shard["option_offsets"][t + 1])
-        return {
+        sample: dict[str, Any] = {
             "obs": obs,
             "option_feats": shard["option_feats"][lo:hi],
             "action_indices": shard["action_indices"][t],
             "action_lens": shard["action_lens"][t],
             "round_reward": self._round_rewards[idx],
         }
+        if all(k in shard for k in PRIV_FIELDS):
+            sample["privileged"] = {k: shard[k][t] for k in PRIV_FIELDS}
+        return sample
 
 
 class ShardAwareBatchSampler:

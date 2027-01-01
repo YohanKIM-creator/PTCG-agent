@@ -1,0 +1,550 @@
+"""Unit and end-to-end smoke tests for utils, logger, CabtEnv, BCTrainer, and PPOTrainer."""
+
+import json
+import tempfile
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+
+import jax
+import numpy as np
+
+from ptcg.datasets.collate import BCCollator
+from ptcg.datasets.dataset import BCDatasetConfig, ShardAwareBatchSampler, ShardDataset
+from ptcg.datasets.parser import EncodedStep, ParserConfig, load_replay_file, parse_replay
+from ptcg.env import CabtEnv, CabtEnvConfig, decode_action_to_cabt
+from ptcg.logger import LocalJsonlLogger, build_logger
+from ptcg.loss import BCLossConfig
+from ptcg.model import (
+    BaselineModelConfig,
+    BaselinePolicyValueNet,
+    PTCGFormer,
+    PTCGFormerConfig,
+)
+from ptcg.trainer import (
+    BCTrainer,
+    BCTrainerConfig,
+    PPOTrainer,
+    PPOTrainerConfig,
+    compute_gae,
+    predict_encoded_step,
+)
+from ptcg.utils import (
+    build_warmup_cosine_schedule,
+    extract_inference_params,
+    load_checkpoint,
+    load_deck_csv,
+    save_checkpoint,
+    weight_decay_mask,
+)
+from tests.test_dataset_collate import _make_synthetic_shard
+
+
+class _MockRawCabtEnv:
+    """Minimal mock of `kaggle_environments` `cabt` simulation supporting BO3 rounds."""
+
+    def __init__(self, decks: list[list[int]], max_steps: int = 8) -> None:
+        self.decks = decks
+        self.max_steps = max_steps
+        self.step_count = 0
+        self.round_num = 1
+        self.wins = [0, 0]
+        self.done = False
+
+    def _make_player_state(self, pid: int, active: bool) -> dict:
+        hand = [{"id": int(self.decks[pid][i]), "playerIndex": pid, "serial": i + 1} for i in range(4)]
+        active_pkm = {
+            "id": int(self.decks[pid][10]),
+            "playerIndex": pid,
+            "serial": 11,
+            "hp": 100,
+            "maxHp": 120,
+            "appearThisTurn": 0,
+            "energies": [0],
+            "energyCards": [{"id": int(self.decks[pid][20]), "playerIndex": pid, "serial": 21}],
+            "preEvolution": [],
+            "tools": [],
+        }
+        return {
+            "active": [active_pkm],
+            "bench": [],
+            "hand": hand,
+            "handCount": len(hand),
+            "deckCount": 50,
+            "discard": [],
+            "prize": [None] * 6,
+            "win": self.wins[pid],
+            "asleep": 0,
+            "burned": 0,
+            "confused": 0,
+            "paralyzed": 0,
+            "poisoned": 0,
+            "benchMax": 5,
+        }
+
+    def _obs_for(self, pid: int) -> dict:
+        p0 = self._make_player_state(0, pid == 0)
+        p1 = self._make_player_state(1, pid == 1)
+        return {
+            "current": {
+                "round": self.round_num,
+                "turn": self.step_count + 1,
+                "turnActionCount": 1,
+                "firstPlayer": 0,
+                "yourIndex": pid,
+                "energyAttached": 0,
+                "retreated": 0,
+                "supporterPlayed": 0,
+                "stadiumPlayed": 0,
+                "stadium": [],
+                "looking": None,
+                "players": [p0, p1],
+            },
+            "select": {
+                "type": 0,
+                "context": 0,
+                "option": [
+                    {"type": 7, "index": 0},
+                    {"type": 13, "attackId": 42},
+                    {"type": 14},
+                ],
+                "minCount": 0,
+                "maxCount": 1,
+                "effect": None,
+                "contextCard": None,
+                "deck": None,
+                "remainDamageCounter": 0,
+                "remainEnergyCost": 0,
+            },
+            "logs": [],
+        }
+
+    def _state(self) -> list[dict]:
+        if self.done:
+            return [
+                {"status": "DONE", "reward": 1.0, "observation": self._obs_for(0)},
+                {"status": "DONE", "reward": -1.0, "observation": self._obs_for(1)},
+            ]
+        active_pid = self.step_count % 2
+        return [
+            {
+                "status": "ACTIVE" if active_pid == 0 else "INACTIVE",
+                "reward": 0.0,
+                "observation": self._obs_for(0),
+            },
+            {
+                "status": "ACTIVE" if active_pid == 1 else "INACTIVE",
+                "reward": 0.0,
+                "observation": self._obs_for(1),
+            },
+        ]
+
+    def reset(self) -> list[dict]:
+        self.step_count = 0
+        self.round_num = 1
+        self.wins = [0, 0]
+        self.done = False
+        return self._state()
+
+    def step(self, actions: list[list[int]]) -> list[dict]:
+        self.step_count += 1
+        if self.step_count == self.max_steps // 2:
+            self.round_num = 2
+            self.wins = [1, 0]
+        elif self.step_count >= self.max_steps:
+            self.wins = [2, 0]
+            self.done = True
+        return self._state()
+
+
+class TestTrainerEnvLoggerUtils(unittest.TestCase):
+    def setUp(self) -> None:
+        self.decks = [[10 + (i % 15) for i in range(60)], [30 + (i % 15) for i in range(60)]]
+
+    def test_utils_checkpoint_and_logger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deck_path = root / "deck.csv"
+            deck_path.write_text("\n".join(str(x) for x in self.decks[0]), encoding="utf-8")
+            loaded_deck = load_deck_csv(deck_path)
+            self.assertEqual(loaded_deck, self.decks[0])
+
+            bad_deck = root / "bad_deck.csv"
+            bad_deck.write_text("1\n2\n3\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_deck_csv(bad_deck)
+
+            sched = build_warmup_cosine_schedule(3e-4, total_steps=4, warmup_steps=50)
+            self.assertIsNotNone(sched)
+
+            # Checkpoint roundtrip + extract_inference_params
+            params = {
+                "shared_vocab": {"w": jax.numpy.ones((4, 4))},
+                "belief_head": {"w": jax.numpy.ones((2, 2))},
+                "priv_critic": {"w": jax.numpy.ones((2, 2))},
+            }
+            mask = weight_decay_mask(
+                {"kernel": jax.numpy.ones((4, 4)), "bias": jax.numpy.zeros((4,))}
+            )
+            self.assertTrue(bool(mask["kernel"]))
+            self.assertFalse(bool(mask["bias"]))
+
+            inf_params = extract_inference_params(params)
+            self.assertEqual(list(inf_params.keys()), ["shared_vocab"])
+
+            ckpt_dir = root / "ckpt"
+            save_checkpoint(ckpt_dir, params, config={"lr": 1e-4}, metrics={"top1": 0.9})
+            restored, cfg, met = load_checkpoint(ckpt_dir, params)
+            self.assertEqual(cfg["lr"], 1e-4)
+            self.assertEqual(met["top1"], 0.9)
+            np.testing.assert_allclose(restored["shared_vocab"]["w"], params["shared_vocab"]["w"])
+
+            # Local logger
+            log_dir = root / "logs"
+            exp_logger = build_logger({"type": "local"}, output_dir=log_dir)
+            self.assertIsInstance(exp_logger, LocalJsonlLogger)
+            exp_logger.log_params({"seed": 67})
+            exp_logger.log_metrics({"loss": 0.5}, step=1, prefix="train")
+            exp_logger.close()
+            self.assertTrue((log_dir / "run_params.json").exists())
+            self.assertTrue((log_dir / "metrics.jsonl").exists())
+
+    def test_cabt_env_and_decode_action(self) -> None:
+        env = CabtEnv(
+            CabtEnvConfig(max_options=16),
+            raw_env_factory=lambda _cfg, decks: _MockRawCabtEnv(decks, max_steps=6),
+        )
+        out = env.reset(decks=self.decks)
+        self.assertFalse(out.done)
+        self.assertEqual(out.active_player, 0)
+        self.assertIsNotNone(out.encoded_step)
+        self.assertIsNotNone(out.privileged)
+        assert out.encoded_step is not None
+        assert out.privileged is not None
+        self.assertEqual(out.privileged["opp_hand_ids"].shape, (24,))
+
+        # Test decode_action_to_cabt: synthetic PASS_NONE -> []
+        n_raw = out.encoded_step.option_feats.shape[0] - int(out.encoded_step.has_synthetic_pass)
+        self.assertEqual(
+            decode_action_to_cabt([n_raw, -1], [True, False], out.encoded_step),
+            [],
+        )
+        self.assertEqual(
+            decode_action_to_cabt([1, 0, 1], [True, True, True], out.encoded_step),
+            [0, 1],
+        )
+
+        saw_round_done = False
+        while not out.done:
+            out = env.step([0])
+            if out.round_done and not out.done:
+                saw_round_done = True
+                self.assertEqual(out.rewards, (1.0, -1.0))
+        self.assertTrue(saw_round_done)
+        self.assertTrue(out.done)
+        self.assertEqual(out.rewards, (1.0, -1.0))
+
+    def test_bc_trainer_for_baseline_and_ptcg_former(self) -> None:
+        parser_cfg = ParserConfig()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s_train = _make_synthetic_shard(
+                root / "train/shard_000000.npz",
+                parser_cfg,
+                [
+                    {
+                        "n_opts": [4, 5, 6, 4],
+                        "actions": [[1], [0, 2], [3], [2]],
+                        "round_reward": 1.0,
+                        "match_reward": 1.0,
+                        "min_score": 1300.0,
+                        "avg_score": 1350.0,
+                    },
+                    {
+                        "n_opts": [5, 4, 6, 5],
+                        "actions": [[0], [1], [2, 4], [1]],
+                        "round_reward": -1.0,
+                        "match_reward": -1.0,
+                        "min_score": 1250.0,
+                        "avg_score": 1300.0,
+                    },
+                ],
+            )
+            s_val = _make_synthetic_shard(
+                root / "val/shard_000000.npz",
+                parser_cfg,
+                [
+                    {
+                        "n_opts": [4, 5, 4, 5],
+                        "actions": [[1], [2], [0], [3]],
+                        "round_reward": 1.0,
+                        "match_reward": 1.0,
+                        "min_score": 1300.0,
+                        "avg_score": 1350.0,
+                    }
+                ],
+            )
+            metadata = {
+                "manifest_path": "unused.csv",
+                "seed": 0,
+                "val_ratio": 0.2,
+                "parser_config": asdict(parser_cfg),
+                "splits": {
+                    "train": {"shards": [s_train]},
+                    "val": {"shards": [s_val]},
+                },
+            }
+            (root / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+            train_ds = ShardDataset(BCDatasetConfig(data_dir=root, split="train", max_options=8))
+            val_ds = ShardDataset(
+                BCDatasetConfig(data_dir=root, split="val", max_options=8, skip_single_option=False)
+            )
+            train_sampler = ShardAwareBatchSampler(train_ds, batch_size=4, shuffle=True, drop_last=True, seed=0)
+            val_sampler = ShardAwareBatchSampler(val_ds, batch_size=4, shuffle=False, drop_last=False, seed=0)
+            train_collator = BCCollator(max_options=8)
+            val_collator = BCCollator(max_options=8, pad_to_batch_size=4)
+
+            # 1. Baseline BCTrainer
+            base_out = root / "out_base"
+            base_model = BaselinePolicyValueNet(BaselineModelConfig(d_model=32, zone_dim=16, trunk_layers=1))
+            base_trainer = BCTrainer(
+                model=base_model,
+                loss_cfg=BCLossConfig(policy_loss_type="soft_ce"),
+                trainer_cfg=BCTrainerConfig(
+                    epochs=2,
+                    lr=1e-3,
+                    warmup_steps=1,
+                    log_every_steps=1,
+                    output_dir=str(base_out),
+                ),
+                train_dataset=train_ds,
+                val_dataset=val_ds,
+                train_sampler=train_sampler,
+                val_sampler=val_sampler,
+                train_collator=train_collator,
+                val_collator=val_collator,
+                exp_logger=LocalJsonlLogger(base_out),
+            )
+            base_summary = base_trainer.fit()
+            self.assertEqual(base_summary["total_steps"], 4)
+            self.assertTrue((base_out / "checkpoints/best/params").exists())
+            self.assertTrue((base_out / "summary.json").exists())
+
+            # 2. PTCGFormer BCTrainer with AR loss + predict_encoded_step
+            former_out = root / "out_former"
+            former_model = PTCGFormer(
+                PTCGFormerConfig(d_model=32, num_layers=1, num_heads=4, d_ff=64, d_ff_option=64, num_option_layers=1)
+            )
+            former_trainer = BCTrainer(
+                model=former_model,
+                loss_cfg=BCLossConfig(policy_loss_type="ar_ce"),
+                trainer_cfg=BCTrainerConfig(
+                    epochs=2,
+                    lr=1e-3,
+                    warmup_steps=1,
+                    log_every_steps=1,
+                    output_dir=str(former_out),
+                ),
+                train_dataset=train_ds,
+                val_dataset=val_ds,
+                train_sampler=train_sampler,
+                val_sampler=val_sampler,
+                train_collator=train_collator,
+                val_collator=val_collator,
+                exp_logger=LocalJsonlLogger(former_out),
+            )
+            former_summary = former_trainer.fit()
+            self.assertEqual(former_summary["total_steps"], 4)
+            self.assertTrue(np.isfinite(former_summary["best_val_metrics"]["top1_acc"]))
+
+            sample0 = train_ds[0]
+            enc_step = EncodedStep(
+                global_scalars=sample0["obs"]["global_scalars"],
+                global_cats=sample0["obs"]["global_cats"],
+                pkm_card_ids=sample0["obs"]["pkm_card_ids"],
+                pkm_tool_ids=sample0["obs"]["pkm_tool_ids"],
+                pkm_feats=sample0["obs"]["pkm_feats"],
+                hand_card_ids=sample0["obs"]["hand_card_ids"],
+                hand_len=int(sample0["obs"]["hand_lens"]),
+                self_discard_ids=sample0["obs"]["self_discard_ids"],
+                self_discard_len=int(sample0["obs"]["self_discard_lens"]),
+                opp_discard_ids=sample0["obs"]["opp_discard_ids"],
+                opp_discard_len=int(sample0["obs"]["opp_discard_lens"]),
+                deck_card_ids=sample0["obs"]["deck_card_ids_seq"],
+                deck_card_counts=sample0["obs"]["deck_card_counts"],
+                opp_events=sample0["obs"]["opp_events"],
+                opp_event_len=int(sample0["obs"]["opp_event_lens"]),
+                opp_known_hand_ids=np.zeros(parser_cfg.max_opp_known_hand, dtype=np.int16),
+                opp_known_hand_meta=np.zeros((parser_cfg.max_opp_known_hand, 2), dtype=np.float16),
+                opp_known_hand_len=0,
+                option_feats=sample0["option_feats"],
+                min_count=int(sample0["obs"]["min_counts"]),
+                max_count=int(sample0["obs"]["max_counts"]),
+                has_synthetic_pass=False,
+            )
+            pred_act, win_p = predict_encoded_step(
+                former_trainer.state.params, former_model, enc_step, max_options=8
+            )
+            self.assertIsInstance(pred_act, list)
+            self.assertTrue(0.0 <= win_p <= 1.0)
+
+    def test_compute_gae_and_ppo_trainer_smoke(self) -> None:
+        adv, ret = compute_gae(
+            rewards=np.array([0.0, 1.0, 0.0], dtype=np.float32),
+            values=np.array([0.2, 0.4, -0.1], dtype=np.float32),
+            dones=np.array([0.0, 1.0, 1.0], dtype=np.float32),
+            gamma=0.9,
+            gae_lambda=0.95,
+        )
+        # Step 1 done=1 resets bootstrapping to step 2!
+        self.assertAlmostEqual(float(adv[1]), 1.0 - 0.4, places=5)
+        self.assertAlmostEqual(float(adv[2]), 0.0 - (-0.1), places=5)
+        np.testing.assert_allclose(ret, adv + np.array([0.2, 0.4, -0.1], dtype=np.float32), atol=1e-5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "ppo_out"
+            env = CabtEnv(
+                CabtEnvConfig(max_options=8),
+                raw_env_factory=lambda _cfg, _decks: _MockRawCabtEnv(self.decks, max_steps=6),
+            )
+            # Pre-seed decks on env.reset via wrapper
+            orig_reset = env.reset
+            env.reset = lambda decks=None: orig_reset(decks=self.decks if decks is None else decks)  # type: ignore[method-assign]
+
+            model = PTCGFormer(
+                PTCGFormerConfig(
+                    d_model=32,
+                    num_layers=1,
+                    num_heads=4,
+                    d_ff=64,
+                    d_ff_option=64,
+                    num_option_layers=1,
+                    num_priv_layers=1,
+                )
+            )
+            ppo_cfg = PPOTrainerConfig(
+                num_updates=2,
+                steps_per_update=12,
+                ppo_epochs=2,
+                minibatch_size=6,
+                max_options=8,
+                league_snapshot_interval=1,
+                save_interval_updates=2,
+                output_dir=str(out_dir),
+            )
+            trainer = PPOTrainer(
+                model=model,
+                env=env,
+                cfg=ppo_cfg,
+                exp_logger=LocalJsonlLogger(out_dir),
+            )
+            # Run with bc_anchor_params == initial params to verify KL-to-BC path too
+            trainer.bc_anchor_params = jax.tree_util.tree_map(lambda x: x, trainer.state.params)
+            trainer._compile_fns()
+            summary = trainer.fit()
+
+            self.assertEqual(summary["num_updates"], 2)
+            self.assertTrue(np.isfinite(summary["last_metrics"]["total_loss"]))
+            self.assertTrue((out_dir / "checkpoints/last/params").exists())
+            self.assertTrue((out_dir / "summary.json").exists())
+
+    def test_ptcg_former_full_bc_with_privileged_and_known_hand(self) -> None:
+        from scripts.parse_replays import save_shard
+
+        raw_dir = Path(__file__).resolve().parents[1] / "data/raw/playground/daily/2026-12-10"
+        replay_files = sorted(raw_dir.glob("*.json"))[:2]
+        if not replay_files:
+            self.skipTest(f"No replay files found in {raw_dir}")
+
+        parser_cfg = ParserConfig(max_opp_events=24, max_opp_known_hand=8)
+        buffered = []
+        for path in replay_files:
+            trajs = parse_replay(load_replay_file(path), parser_cfg)
+            for t in trajs:
+                buffered.append((t, {"avg_score": 1400.0, "min_score": 1300.0}))
+
+        # Verify opp_known_hand and privileged opp_hand consistency on real replays
+        max_kh = max(int(t.opp_known_hand_lens.max()) for t, _ in buffered)
+        self.assertGreaterEqual(max_kh, 0)
+        for t, _ in buffered:
+            self.assertEqual(t.opp_known_hand_ids.shape[1], 8)
+            self.assertEqual(t.priv_opp_hand_ids.shape[1], parser_cfg.max_hand)
+            for step_i in range(len(t.rewards)):
+                opp_hc = round(float(t.global_scalars[step_i, 13]) * 20.0)
+                kh_len = int(t.opp_known_hand_lens[step_i])
+                ph_len = int(t.priv_opp_hand_lens[step_i])
+                if kh_len > 0 and ph_len == opp_hc:
+                    known_cards = set(int(c) for c in t.opp_known_hand_ids[step_i, :kh_len] if c > 0)
+                    true_cards = set(int(c) for c in t.priv_opp_hand_ids[step_i, :ph_len] if c > 0)
+                    self.assertTrue(known_cards.issubset(true_cards))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            half = max(1, len(buffered) // 2)
+            s_tr = save_shard(buffered[:half], root / "train/shard_000000.npz", compress=False)
+            s_va = save_shard(buffered[half:], root / "val/shard_000000.npz", compress=False)
+            metadata = {
+                "manifest_path": "real_test.csv",
+                "seed": 0,
+                "val_ratio": 0.5,
+                "parser_config": asdict(parser_cfg),
+                "splits": {"train": {"shards": [s_tr]}, "val": {"shards": [s_va]}},
+            }
+            (root / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+
+            tr_ds = ShardDataset(BCDatasetConfig(data_dir=root, split="train", max_options=64))
+            va_ds = ShardDataset(
+                BCDatasetConfig(data_dir=root, split="val", max_options=64, skip_single_option=False)
+            )
+            tr_smp = ShardAwareBatchSampler(tr_ds, batch_size=8, shuffle=True, drop_last=True, seed=1)
+            va_smp = ShardAwareBatchSampler(va_ds, batch_size=8, shuffle=False, drop_last=False, seed=1)
+            col_tr = BCCollator(max_options=64, belief_vocab_size=2048)
+            col_va = BCCollator(max_options=64, pad_to_batch_size=8, belief_vocab_size=2048)
+
+            out_dir = root / "full_former_bc"
+            model = PTCGFormer(
+                PTCGFormerConfig(
+                    d_model=32,
+                    num_layers=1,
+                    num_heads=4,
+                    d_ff=64,
+                    d_ff_option=64,
+                    num_option_layers=1,
+                    num_priv_layers=1,
+                )
+            )
+            trainer = BCTrainer(
+                model=model,
+                loss_cfg=BCLossConfig(
+                    policy_loss_type="ar_ce",
+                    value_loss_weight=0.5,
+                    priv_value_loss_weight=0.5,
+                    belief_loss_weight=0.2,
+                ),
+                trainer_cfg=BCTrainerConfig(
+                    epochs=1,
+                    max_steps_per_epoch=3,
+                    max_val_steps=2,
+                    lr=1e-3,
+                    warmup_steps=1,
+                    log_every_steps=1,
+                    output_dir=str(out_dir),
+                    run_training_heads=True,
+                ),
+                train_dataset=tr_ds,
+                val_dataset=va_ds,
+                train_sampler=tr_smp,
+                val_sampler=va_smp,
+                train_collator=col_tr,
+                val_collator=col_va,
+                exp_logger=LocalJsonlLogger(out_dir),
+            )
+            summary = trainer.fit()
+            self.assertGreater(summary["last_train_metrics"]["priv_value_loss"], 0.0)
+            self.assertGreater(summary["last_train_metrics"]["belief_loss"], 0.0)
+            self.assertTrue(np.isfinite(summary["best_val_metrics"]["top1_acc"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

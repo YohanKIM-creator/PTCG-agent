@@ -1,0 +1,42 @@
+# PTCGFormer configuration (matches docs/assets/main_model_architecture.png)
+name: ptcg_former
+card_vocab_size: 2048
+attack_vocab_size: 2048
+select_type_vocab_size: 12
+select_context_vocab_size: 64
+option_type_vocab_size: 20
+area_vocab_size: 16
+slot_vocab_size: 64
+energy_type_vocab_size: 16
+log_type_vocab_size: 32
+
+card_emb_dim: 64
+attack_emb_dim: 32
+small_emb_dim: 16
+
+d_model: 256
+num_layers: 6
+num_heads: 8
+d_ff: 512
+num_option_layers: 2
+d_ff_option: 512
+num_priv_layers: 2
+dropout_rate: 0.1
+
+max_opp_events_pos: 32
+max_opp_known_hand: 8
+opp_event_value_scale: 400.0
+max_action_len: 4
+belief_vocab_size: 2048
+shift_option_slots: true
+
+# Ablation toggles
+share_card_embedding: true
+use_adaln_zero: true
+use_rel_bias: true
+use_dual_pointer: true
+use_option_attn: true
+use_ar_decoder: true
+use_opp_known_hand: true
+use_belief_head: true
+use_priv_critic: true

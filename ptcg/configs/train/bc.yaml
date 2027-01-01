@@ -1,0 +1,28 @@
+mode: bc
+
+loss:
+  policy_loss_type: soft_ce    # soft_ce | bce | ar_ce
+  label_smoothing: 0.0
+  value_loss_type: bce         # bce | mse
+  value_loss_weight: 0.5
+  priv_value_loss_weight: 0.5
+  belief_loss_weight: 0.2
+  entropy_coef: 0.0
+  choice_only_policy_loss: false
+
+trainer:
+  epochs: 10
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  warmup_steps: 500
+  min_lr_ratio: 0.05
+  grad_clip_norm: 1.0
+  seed: ${seed}
+  log_every_steps: 100
+  eval_every_epochs: 1
+  max_steps_per_epoch: null
+  max_val_steps: null
+  output_dir: ${output_dir}
+  save_best_metric: top1_acc
+  save_best_mode: max
+  run_training_heads: false

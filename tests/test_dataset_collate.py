@@ -1,23 +1,22 @@
 """Unit and end-to-end tests for ShardDataset, ShardAwareBatchSampler, and BCCollator."""
 
-from dataclasses import asdict
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import asdict
+from pathlib import Path
 
 import numpy as np
 
-from scripts.parse_replays import save_shard
 from ptcg.datasets.collate import (
-    BCCollator,
     OPT_DST_SLOT_COL,
     OPT_SRC_SLOT_COL,
+    BCCollator,
     collate_encoded_steps,
 )
 from ptcg.datasets.dataset import (
-    BCDatasetConfig,
     OBS_FIELDS,
+    BCDatasetConfig,
     ShardAwareBatchSampler,
     ShardDataset,
     iter_batches,
@@ -32,6 +31,7 @@ from ptcg.datasets.parser import (
     load_replay_file,
     parse_replay,
 )
+from scripts.parse_replays import save_shard
 
 RAW_REPLAY_DIR = Path(__file__).resolve().parents[1] / "data/raw/playground/daily/2026-12-10"
 

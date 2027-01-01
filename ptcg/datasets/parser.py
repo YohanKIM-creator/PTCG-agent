@@ -12,13 +12,15 @@ Pipeline:
     - parse replay
 """
 
-from collections import Counter
-from dataclasses import dataclass
-from enum import IntEnum # for working with magic numbers
 import json
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
+from enum import IntEnum  # for working with magic numbers
 from pathlib import Path
 from typing import Any
+
 import numpy as np
+
 
 class SelectType(IntEnum):
     MAIN = 0 # Normal Turn actions
@@ -75,7 +77,8 @@ class ParserConfig:
     max_hand: int = 24
     max_discard: int = 60
     max_unique_deck: int = 32 # max unique card IDs in a 60-card deck (for deck tracker)
-    max_opp_events: int = 16 # rolling buffer of last K opponent log events
+    max_opp_events: int = 24 # rolling buffer of last K opponent log events
+    max_opp_known_hand: int = 8 # rolling tracker of publicly revealed cards in opp hand
     max_energy_types: int = 12
     max_action_len: int = 4 # top-k multi-select (up to 3 observed)
     add_pass_option: bool = True # append synthetic PASS_NONE option when minCount == 0
@@ -119,6 +122,9 @@ class EncodedStep:
     deck_card_counts: np.ndarray    # float16[max_unique_deck]
     opp_events: np.ndarray          # int16[max_opp_events, 7]
     opp_event_len: int
+    opp_known_hand_ids: np.ndarray  # int16[max_opp_known_hand]
+    opp_known_hand_meta: np.ndarray # float16[max_opp_known_hand, 2]
+    opp_known_hand_len: int
     option_feats: np.ndarray        # int16[num_options, 11] <- table of all legal actions in step
     min_count: int
     max_count: int
@@ -149,6 +155,15 @@ class ParsedTrajectory:
     deck_card_counts: np.ndarray    # float16[T, max_unique_deck]
     opp_events: np.ndarray          # int16[T, max_opp_events, 7]
     opp_event_lens: np.ndarray      # int8[T]
+    opp_known_hand_ids: np.ndarray  # int16[T, max_opp_known_hand]
+    opp_known_hand_meta: np.ndarray # float16[T, max_opp_known_hand, 2]
+    opp_known_hand_lens: np.ndarray # int8[T]
+
+    # Training-only privileged opponent state (extracted from replay steps[t][1-p])
+    priv_opp_hand_ids: np.ndarray   # int16[T, max_hand]
+    priv_opp_hand_lens: np.ndarray  # int8[T]
+    priv_opp_deck_ids: np.ndarray   # int16[T, max_unique_deck]
+    priv_opp_deck_counts: np.ndarray # float16[T, max_unique_deck]
 
     # Ragged legal options packed flat (CSR); collate.py pads to static max_options for JAX
     option_feats: np.ndarray        # int16[total_options, 11]
@@ -237,7 +252,8 @@ def fill_pokemon(
     f[10] = len(energies) * 0.125
 
     for energy_type in energies:
-        f[11 + energy_type] += 0.25
+        if 0 <= energy_type < len(f) - 11:
+            f[11 + energy_type] += 0.25
 
 
 def resolve_area(
@@ -259,7 +275,7 @@ def resolve_area(
     else:
         return None
 
-    return arr[index] if arr else None
+    return arr[index] if arr and 0 <= index < len(arr) else None
 
 # steps[t][p]["observation"]["select"]["option"] -- list[dict] of legal choices (agent picks 0-based indices):
 #   every option has "type" (OptionType int); extra keys depend on type:
@@ -338,7 +354,7 @@ def fill_option(
         row[10] = option["number"]
     
 class RoundTracker:
-    """Tracks inference-legal deck counts and last-K opponent log events."""
+    """Tracks inference-legal deck counts, opponent events, and publicly known opponent hand cards."""
     
     __slots__ = (
         "cfg",
@@ -347,6 +363,7 @@ class RoundTracker:
         "_init_counts", # int16[max_unique_deck] starting copy counts from the 60-card deck
         "_opp_buf", # int16[max_opp_events, 7] rolling buffer of last K opponent log events
         "_opp_len", # number of filled rows currently in _opp_buff (0..max_opp_events)
+        "_known_hand", # OrderedDict[serial, (card_id, seen_turn)] of publicly revealed opp hand cards
         "_current_round"
     )
 
@@ -364,11 +381,13 @@ class RoundTracker:
 
         self._opp_buf = np.zeros((cfg.max_opp_events, NUM_EVENT_FIELDS), dtype=np.int16)
         self._opp_len = 0
+        self._known_hand: OrderedDict[int, tuple[int, int]] = OrderedDict()
         self._current_round: int = 1
 
     def reset_round(self):
         self._opp_buf.fill(0)
         self._opp_len = 0
+        self._known_hand.clear()
 
     def update_opp_events(self, obs: dict[str, Any], out_buf: np.ndarray) -> int:
         current = obs["current"]
@@ -401,10 +420,66 @@ class RoundTracker:
             out_buf[: self._opp_len] = self._opp_buf[: self._opp_len]
         return self._opp_len
 
+    def update_opp_known_hand(
+        self,
+        obs: dict[str, Any],
+        out_ids: np.ndarray,
+        out_meta: np.ndarray,
+    ) -> int:
+        """Track inference-legal publicly revealed cards currently in opponent's hand."""
+        current = obs["current"]
+        your_idx = current["yourIndex"]
+        opp_idx = 1 - your_idx
+        turn = int(current["turn"])
+        opp = current["players"][opp_idx]
+        opp_hand_count = int(opp["handCount"])
+
+        for log in obs["logs"]:
+            if log.get("playerIndex") != opp_idx:
+                continue
+            lt = log["type"]
+            if lt == 6:
+                from_area = log.get("fromArea")
+                to_area = log.get("toArea")
+                serial = log.get("serial")
+                card_id = log.get("cardId")
+                if to_area == AreaType.HAND and serial is not None and card_id:
+                    self._known_hand[int(serial)] = (int(card_id), turn)
+                    self._known_hand.move_to_end(int(serial))
+                elif from_area == AreaType.HAND and to_area != AreaType.HAND and serial is not None:
+                    self._known_hand.pop(int(serial), None)
+            elif lt == 7:
+                # Hidden hand -> deck (Iono / Judge / Unfair Stamp) invalidates known hand
+                if log.get("fromArea") == AreaType.HAND and log.get("toArea") == AreaType.DECK:
+                    self._known_hand.clear()
+            elif lt in (4, 10, 11, 12, 13):
+                # Publicly played Pokemon/Trainer, attached energy, evolved, or tool-equipped from hand
+                serial = log.get("serial")
+                if serial is not None:
+                    self._known_hand.pop(int(serial), None)
+
+        if opp_hand_count <= 0:
+            self._known_hand.clear()
+        else:
+            while len(self._known_hand) > opp_hand_count:
+                self._known_hand.popitem(last=False)
+
+        cap = self.cfg.max_opp_known_hand
+        items = list(self._known_hand.values())[-cap:]
+        n_known = len(items)
+        for i, (card_id, seen_turn) in enumerate(items):
+            out_ids[i] = card_id
+            out_meta[i, 0] = min(max(turn - seen_turn, 0) * 0.1, 3.0)
+            out_meta[i, 1] = 1.0
+        return n_known
+
     def fill_unseen_deck(self, obs: dict[str, Any], out_ids: np.ndarray, out_counts: np.ndarray):
         out_ids[:] = self.unique_deck_ids
-        current = obs["current"]
-        select = obs["select"]
+        current = obs.get("current")
+        if current is None:
+            out_counts[:] = self._init_counts * np.float16(0.25)
+            return
+        select = obs.get("select") or {}
         your_idx = current["yourIndex"]
         me = current["players"][your_idx]
         remaining = self._init_counts.copy()
@@ -422,7 +497,7 @@ class RoundTracker:
             if slot is not None:
                 remaining[slot] -= 1
 
-        for card in me["hand"]:
+        for card in me["hand"] or ():
             _mark(card)
         for card in me["discard"]:
             _mark(card)
@@ -441,8 +516,8 @@ class RoundTracker:
             _mark(card)
         for card in current["looking"] or ():
             _mark(card)
-        _mark(select["effect"])
-        _mark(select["contextCard"])
+        _mark(select.get("effect"))
+        _mark(select.get("contextCard"))
 
         out_counts[:] = remaining * np.float16(0.25)
 
@@ -465,9 +540,11 @@ class RoundTracker:
         d_ids = np.zeros(cfg.max_unique_deck, dtype=np.int16)
         d_cnts = np.zeros(cfg.max_unique_deck, dtype=np.float16)
         opp_ev = np.zeros((cfg.max_opp_events, NUM_EVENT_FIELDS), dtype=np.int16)
+        kh_ids = np.zeros(cfg.max_opp_known_hand, dtype=np.int16)
+        kh_meta = np.zeros((cfg.max_opp_known_hand, 2), dtype=np.float16)
         opt_feats = np.zeros((n_opts, NUM_OPT_CATS), dtype=np.int16)
         
-        h_len, sd_len, od_len, ev_len = fill_step(
+        h_len, sd_len, od_len, ev_len, kh_len = fill_step(
             obs=obs,
             tracker=self,
             cfg=cfg,
@@ -484,6 +561,8 @@ class RoundTracker:
             out_opp_ev=opp_ev,
             out_opts=opt_feats,
             has_pass=has_pass,
+            out_known_hand_ids=kh_ids,
+            out_known_hand_meta=kh_meta,
         )
 
         return EncodedStep(
@@ -502,6 +581,9 @@ class RoundTracker:
             deck_card_counts=d_cnts,
             opp_events=opp_ev,
             opp_event_len=ev_len,
+            opp_known_hand_ids=kh_ids,
+            opp_known_hand_meta=kh_meta,
+            opp_known_hand_len=kh_len,
             option_feats=opt_feats,
             min_count=min_c,
             max_count=max_c,
@@ -525,7 +607,9 @@ def fill_step(
     out_opp_ev: np.ndarray,
     out_opts: np.ndarray,
     has_pass: bool,
-) -> tuple[int, int, int, int]:
+    out_known_hand_ids: np.ndarray | None = None,
+    out_known_hand_meta: np.ndarray | None = None,
+) -> tuple[int, int, int, int, int]:
     current = obs["current"]
     select = obs["select"]
     players = current["players"]
@@ -600,9 +684,13 @@ def fill_step(
     for i in range(od_len):
         out_opp_disc[i] = opp_disc[i]["id"]
 
-    # Deck tracker & rolling opponent events
+    # Deck tracker, rolling opponent events & publicly known opponent hand
     tracker.fill_unseen_deck(obs, out_deck_ids, out_deck_cnts)
     ev_len = tracker.update_opp_events(obs, out_opp_ev)
+    if out_known_hand_ids is not None and out_known_hand_meta is not None:
+        kh_len = tracker.update_opp_known_hand(obs, out_known_hand_ids, out_known_hand_meta)
+    else:
+        kh_len = 0
 
     # Legal options
     raw_opts = select["option"]
@@ -616,7 +704,7 @@ def fill_step(
         p_row[3] = -1
         p_row[6] = -1
 
-    return h_len, sd_len, od_len, ev_len
+    return h_len, sd_len, od_len, ev_len, kh_len
 
 
 def select_top_k_action(scores: np.ndarray, step: EncodedStep) -> list[int]:
@@ -707,9 +795,8 @@ def parse_replay(
     ep_id = str(replay["info"]["EpisodeId"])
     decks = [np.asarray(_unwrap_action(steps[1][player_id]["action"]), dtype=np.int16) for player_id in (0, 1)]
 
-    # Pass 1: group (obs, action) by (player_id, round)
-    # (player_id, round_num) -> list of (obs, action)
-    buckets: dict[tuple[int, int], list[tuple[dict[str, Any], list[int]]]] = {}
+    # Pass 1: group (obs, opp_obs, action) by (player_id, round)
+    buckets: dict[tuple[int, int], list[tuple[dict[str, Any], dict[str, Any] | None, list[int]]]] = {}
     round_wins: dict[int, tuple[int, int]] = {}
     add_pass = cfg.add_pass_option
     
@@ -718,6 +805,7 @@ def parse_replay(
         player_id = 0 if step[0]["status"] == "ACTIVE" else 1
 
         obs = step[player_id]["observation"]
+        opp_obs = step[1 - player_id].get("observation")
         current = obs["current"]
         action = _unwrap_action(steps[t + 1][player_id]["action"])
 
@@ -726,7 +814,7 @@ def parse_replay(
             players = current["players"]
             round_wins[round_id] = (players[0]["win"], players[1]["win"]) # current score
 
-        buckets.setdefault((player_id, round_id), []).append((obs, action))
+        buckets.setdefault((player_id, round_id), []).append((obs, opp_obs, action))
 
     round_rewards = infer_round_rewards(round_wins, final_rewards)
     trackers = (RoundTracker(decks[0], cfg), RoundTracker(decks[1], cfg))
@@ -739,9 +827,11 @@ def parse_replay(
     for (player_id, round_id), items in buckets.items():
         T = len(items)
         tracker = trackers[player_id]
+        opp_tracker = trackers[1 - player_id]
+        opp_player_id = 1 - player_id
         opt_offsets = np.zeros(T + 1, dtype=np.int32)
         total_opts = 0
-        for i, (obs, _) in enumerate(items):
+        for i, (obs, _, _) in enumerate(items):
             sel = obs["select"]
             total_opts += len(sel["option"]) + int(add_pass and sel["minCount"] == 0)
             opt_offsets[i + 1] = total_opts
@@ -761,19 +851,26 @@ def parse_replay(
         d_cnts = np.zeros((T, cfg.max_unique_deck), dtype=np.float16)
         opp_ev = np.zeros((T, cfg.max_opp_events, NUM_EVENT_FIELDS), dtype=np.int16)
         opp_ev_lens = np.empty(T, dtype=np.int8)
+        kh_ids = np.zeros((T, cfg.max_opp_known_hand), dtype=np.int16)
+        kh_meta = np.zeros((T, cfg.max_opp_known_hand, 2), dtype=np.float16)
+        kh_lens = np.empty(T, dtype=np.int8)
+        priv_opp_hand_ids = np.zeros((T, cfg.max_hand), dtype=np.int16)
+        priv_opp_hand_lens = np.empty(T, dtype=np.int8)
+        priv_opp_deck_ids = np.zeros((T, cfg.max_unique_deck), dtype=np.int16)
+        priv_opp_deck_counts = np.zeros((T, cfg.max_unique_deck), dtype=np.float16)
         opt_feats = np.zeros((total_opts, NUM_OPT_CATS), dtype=np.int16)
         min_counts = np.empty(T, dtype=np.int8)
         max_counts = np.empty(T, dtype=np.int8)
         act_arr = np.full((T, cfg.max_action_len), -1, dtype=np.int16)
         act_lens = np.empty(T, dtype=np.int8)
 
-        for i, (obs, act) in enumerate(items):
+        for i, (obs, opp_obs, act) in enumerate(items):
             sel = obs["select"]
             min_c, max_c = sel["minCount"], sel["maxCount"]
             has_pass = add_pass and (min_c == 0)
             lo, hi = int(opt_offsets[i]), int(opt_offsets[i + 1])
 
-            h_len, sd_len, od_len, ev_len = fill_step(
+            h_len, sd_len, od_len, ev_len, kh_len = fill_step(
                 obs=obs,
                 tracker=tracker,
                 cfg=cfg,
@@ -790,13 +887,32 @@ def parse_replay(
                 out_opp_ev=opp_ev[i],
                 out_opts=opt_feats[lo:hi],
                 has_pass=has_pass,
+                out_known_hand_ids=kh_ids[i],
+                out_known_hand_meta=kh_meta[i],
             )
             hand_lens[i] = h_len
             s_disc_lens[i] = sd_len
             o_disc_lens[i] = od_len
             opp_ev_lens[i] = ev_len
+            kh_lens[i] = kh_len
             min_counts[i] = min_c
             max_counts[i] = max_c
+
+            # Training-only privileged opponent state
+            opp_cur = opp_obs.get("current") if opp_obs is not None else None
+            if opp_cur is not None and opp_cur.get("round") == round_id:
+                opp_hand = opp_cur["players"][opp_player_id].get("hand") or ()
+                ph_len = min(len(opp_hand), cfg.max_hand)
+                for j in range(ph_len):
+                    priv_opp_hand_ids[i, j] = opp_hand[j]["id"]
+                priv_opp_hand_lens[i] = ph_len
+                opp_tracker.fill_unseen_deck(
+                    opp_obs, priv_opp_deck_ids[i], priv_opp_deck_counts[i]
+                )
+            else:
+                priv_opp_hand_lens[i] = 0
+                priv_opp_deck_ids[i] = opp_tracker.unique_deck_ids
+                priv_opp_deck_counts[i] = opp_tracker._init_counts * np.float16(0.25)
 
             if not act and has_pass:
                 act_arr[i, 0] = (hi - lo) - 1  # PASS_NONE index
@@ -836,6 +952,13 @@ def parse_replay(
                 deck_card_counts=d_cnts,
                 opp_events=opp_ev,
                 opp_event_lens=opp_ev_lens,
+                opp_known_hand_ids=kh_ids,
+                opp_known_hand_meta=kh_meta,
+                opp_known_hand_lens=kh_lens,
+                priv_opp_hand_ids=priv_opp_hand_ids,
+                priv_opp_hand_lens=priv_opp_hand_lens,
+                priv_opp_deck_ids=priv_opp_deck_ids,
+                priv_opp_deck_counts=priv_opp_deck_counts,
                 option_feats=opt_feats,
                 option_offsets=opt_offsets,
                 min_counts=min_counts,
