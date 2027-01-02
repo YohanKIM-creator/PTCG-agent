@@ -5,7 +5,7 @@ import json
 import logging
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +57,7 @@ class PPOTrainerConfig:
     output_dir: str = "outputs/ppo"
     reset_value_heads: bool = False
     critic_warmup_updates: int = 0
+    detach_obs_value: bool = True
 
     def __post_init__(self) -> None:
         if self.critic_warmup_updates < 0:
@@ -108,23 +109,29 @@ def compute_gae(
 
 
 class LeagueOpponentPool:
-    """Maintains historical parameter snapshots to prevent cyclic forgetting in self-play."""
+    """Maintains historical parameter snapshots plus an optional permanent anchor."""
 
-    def __init__(self, max_size: int = 8) -> None:
+    def __init__(self, max_size: int = 8, anchor_params: Any | None = None) -> None:
         self._snapshots: deque[Any] = deque(maxlen=max(1, max_size))
+        self._anchor: Any | None = (
+            jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), anchor_params)
+            if anchor_params is not None
+            else None
+        )
 
     def __len__(self) -> int:
-        return len(self._snapshots)
+        return len(self._snapshots) + (1 if self._anchor is not None else 0)
 
     def add(self, params: Any) -> None:
         frozen = jax.tree_util.tree_map(lambda x: jnp.array(x, copy=True), params)
         self._snapshots.append(frozen)
 
     def sample(self, rng: np.random.Generator, current_params: Any, self_play_prob: float) -> Any:
-        if not self._snapshots or rng.random() < self_play_prob:
+        opponents = ([self._anchor] if self._anchor is not None else []) + list(self._snapshots)
+        if not opponents or rng.random() < self_play_prob:
             return current_params
-        idx = int(rng.integers(0, len(self._snapshots)))
-        return self._snapshots[idx]
+        idx = int(rng.integers(0, len(opponents)))
+        return opponents[idx]
 
 
 @dataclass(slots=True)
@@ -156,6 +163,9 @@ class PPOTrainer:
     ) -> None:
         self.model = model
         self.is_ptcg_former = isinstance(model, PTCGFormer)
+        if self.is_ptcg_former and cfg.detach_obs_value and not self.model.cfg.stop_grad_obs_value:
+            self.model = PTCGFormer(cfg=replace(self.model.cfg, stop_grad_obs_value=True))
+            logger.info("Detached obs_value_head gradients from Transformer backbone for PPO.")
         self.env = env
         self.cfg = cfg
         self.exp_logger = exp_logger
@@ -177,13 +187,16 @@ class PPOTrainer:
         critic_keys = ("obs_value_head", "priv_critic") if self.is_ptcg_former else ("value_head",)
         needs_fresh_init = init_params is None
         if init_params is not None and isinstance(init_params, dict):
-            missing_belief = self.model.cfg.use_belief_head and "belief_head" not in init_params
-            missing_priv = (
-                self.model.cfg.use_priv_critic
-                and cfg.use_privileged_critic
-                and "priv_critic" not in init_params
-            )
-            needs_fresh_init = missing_belief or missing_priv or cfg.reset_value_heads
+            if self.is_ptcg_former:
+                missing_belief = self.model.cfg.use_belief_head and "belief_head" not in init_params
+                missing_priv = (
+                    self.model.cfg.use_priv_critic
+                    and cfg.use_privileged_critic
+                    and "priv_critic" not in init_params
+                )
+                needs_fresh_init = missing_belief or missing_priv or cfg.reset_value_heads
+            else:
+                needs_fresh_init = cfg.reset_value_heads
 
         if needs_fresh_init:
             step0 = self.env.reset()
@@ -239,8 +252,12 @@ class PPOTrainer:
             params = init_params
 
         self.num_params = count_parameters(params)
-        self.league = LeagueOpponentPool(max_size=cfg.max_league_size)
-        self.league.add(params)
+        self.league = LeagueOpponentPool(
+            max_size=cfg.max_league_size,
+            anchor_params=bc_anchor_params,
+        )
+        if bc_anchor_params is None:
+            self.league.add(params)
 
         tx = optax.chain(
             optax.clip_by_global_norm(cfg.grad_clip_norm),
@@ -378,7 +395,13 @@ class PPOTrainer:
                 priv_v_loss = jnp.asarray(0.0, dtype=jnp.float32)
                 if "priv_value_logit" in out and cfg.priv_value_coef > 0.0:
                     priv_pred = 2.0 * jax.nn.sigmoid(out["priv_value_logit"]) - 1.0
-                    priv_v_loss = jnp.mean((priv_pred - mb["returns"]) ** 2)
+                    sq_err = (priv_pred - mb["returns"]) ** 2
+                    priv_valid = mb.get("priv_valid")
+                    if priv_valid is not None:
+                        pw = priv_valid.astype(jnp.float32)
+                        priv_v_loss = jnp.sum(sq_err * pw) / jnp.maximum(pw.sum(), 1.0)
+                    else:
+                        priv_v_loss = jnp.mean(sq_err)
 
                 kl_bc = jnp.asarray(0.0, dtype=jnp.float32)
                 if (not critic_only) and bc_anchor is not None and cfg.kl_bc_coef > 0.0:
@@ -598,17 +621,28 @@ class PPOTrainer:
             "advantages": adv_arr.astype(np.float32),
             "returns": ret_arr.astype(np.float32),
         }
-        if all(r.privileged is not None for r in flat_records):
+        sample_priv = next((r.privileged for r in flat_records if r.privileged is not None), None)
+        priv_valid = np.asarray([r.privileged is not None for r in flat_records], dtype=bool)
+        if sample_priv is not None:
+            zero_priv = {k: np.zeros_like(v) for k, v in sample_priv.items()}
             rollout["privileged"] = {
-                k: np.stack([r.privileged[k] for r in flat_records if r.privileged is not None], axis=0)
-                for k in flat_records[0].privileged  # type: ignore[union-attr]
+                k: np.stack(
+                    [
+                        (r.privileged[k] if r.privileged is not None else zero_priv[k])
+                        for r in flat_records
+                    ],
+                    axis=0,
+                )
+                for k in sample_priv
             }
+            rollout["priv_valid"] = priv_valid
 
         rollout_stats = {
             "rollout_steps": float(len(flat_records)),
             "rounds_finished": float(rounds_finished),
             "p0_winrate": (p0_round_wins / rounds_finished) if rounds_finished > 0 else 0.0,
             "mean_return": float(ret_arr.mean()),
+            "priv_valid_frac": float(priv_valid.mean()) if len(flat_records) > 0 else 0.0,
         }
         return rollout, rollout_stats
 
@@ -659,7 +693,7 @@ class PPOTrainer:
             }
             self.exp_logger.log_metrics(last_metrics, step=update, prefix="ppo")
             logger.info(
-                "upd=%d/%d (%s) rds=%.0f p0_wr=%.2f ret=%+.3f v_loss=%.4f kl_bc=%.4f app_kl=%.4f clip=%.3f ent=%.3f",
+                "upd=%d/%d (%s) rds=%.0f p0_wr=%.2f ret=%+.3f v_loss=%.4f pv_loss=%.4f (pv=%.2f) kl_bc=%.4f app_kl=%.4f clip=%.3f ent=%.3f",
                 update,
                 self.cfg.num_updates,
                 "warmup" if critic_only else "ppo",
@@ -667,6 +701,8 @@ class PPOTrainer:
                 last_metrics["p0_winrate"],
                 last_metrics["mean_return"],
                 last_metrics["value_loss"],
+                last_metrics["priv_value_loss"],
+                last_metrics["priv_valid_frac"],
                 last_metrics["kl_bc"],
                 last_metrics["approx_kl"],
                 last_metrics["clip_frac"],
