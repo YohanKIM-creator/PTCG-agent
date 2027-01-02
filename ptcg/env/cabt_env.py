@@ -221,6 +221,14 @@ class CabtEnv:
                 return pid
         return None
 
+    @staticmethod
+    def _normalize_zero_sum_rewards(r0: float, r1: float) -> tuple[float, float]:
+        if r0 > r1:
+            return (1.0, -1.0)
+        if r1 > r0:
+            return (-1.0, 1.0)
+        return (0.0, 0.0)
+
     def _build_step_output(
         self,
         state: list[dict[str, Any]],
@@ -234,7 +242,7 @@ class CabtEnv:
         if done or active is None:
             r0 = float(state[0].get("reward") or 0.0)
             r1 = float(state[1].get("reward") or 0.0)
-            final_rewards = round_rewards if round_done else (r0, r1)
+            final_rewards = round_rewards if round_done else self._normalize_zero_sum_rewards(r0, r1)
             info: dict[str, Any] = {"round": self._last_round, "wins": self._last_wins}
             if self._last_opp_deck_name is not None:
                 info["opp_deck"] = self._last_opp_deck_name
@@ -323,7 +331,7 @@ class CabtEnv:
 
         if done:
             round_done = True
-            round_rewards = (
+            round_rewards = self._normalize_zero_sum_rewards(
                 float(state[0].get("reward") or 0.0),
                 float(state[1].get("reward") or 0.0),
             )
