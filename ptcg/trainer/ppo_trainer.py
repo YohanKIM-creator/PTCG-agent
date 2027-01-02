@@ -60,12 +60,16 @@ class PPOTrainerConfig:
     reset_value_heads: bool = False
     critic_warmup_updates: int = 0
     detach_obs_value: bool = True
+    prize_shaping_coef: float = 0.0
+    damage_shaping_coef: float = 0.0
 
     def __post_init__(self) -> None:
         if self.critic_warmup_updates < 0:
             raise ValueError(
                 f"critic_warmup_updates must be >= 0, got {self.critic_warmup_updates}"
             )
+        if self.prize_shaping_coef < 0.0 or self.damage_shaping_coef < 0.0:
+            raise ValueError("Shaping coefficients must be >= 0.0")
 
 
 class PPOTrainState(train_state.TrainState):
@@ -110,6 +114,25 @@ def compute_gae(
     return advantages, returns
 
 
+def compute_step_potential(
+    enc_step: EncodedStep,
+    prize_coef: float,
+    damage_coef: float,
+) -> float:
+    """Compute ego-centric zero-sum state potential Φ(s) from prize & damage advantage."""
+    if prize_coef == 0.0 and damage_coef == 0.0:
+        return 0.0
+    prize_pot = float(enc_step.global_scalars[15]) - float(enc_step.global_scalars[10])
+    pkm_feats = enc_step.pkm_feats
+    half = pkm_feats.shape[0] // 2
+    self_alive = pkm_feats[:half, 0] > 0.5
+    opp_alive = pkm_feats[half:, 0] > 0.5
+    self_dmg = float(np.sum(pkm_feats[:half, 5][self_alive]))
+    opp_dmg = float(np.sum(pkm_feats[half:, 5][opp_alive]))
+    dmg_pot = float(np.clip(0.4 * (opp_dmg - self_dmg), -1.0, 1.0))
+    return prize_coef * prize_pot + damage_coef * dmg_pot
+
+
 class LeagueOpponentPool:
     """Maintains historical parameter snapshots plus an optional permanent anchor."""
 
@@ -146,6 +169,7 @@ class _PlayerStepRecord:
     log_prob: float
     value: float
     privileged: dict[str, np.ndarray] | None
+    potential: float = 0.0
     reward: float = 0.0
     done: bool = False
 
@@ -507,12 +531,20 @@ class PPOTrainer:
         flat_adv: list[np.ndarray],
         flat_ret: list[np.ndarray],
         last_value: float = 0.0,
+        last_potential: float = 0.0,
     ) -> None:
         if not records:
             return
         rewards = np.asarray([r.reward for r in records], dtype=np.float32)
         values = np.asarray([r.value for r in records], dtype=np.float32)
         dones = np.asarray([float(r.done) for r in records], dtype=np.float32)
+        if self.cfg.prize_shaping_coef > 0.0 or self.cfg.damage_shaping_coef > 0.0:
+            pots = np.asarray([r.potential for r in records], dtype=np.float32)
+            next_pots = np.empty_like(pots)
+            next_pots[:-1] = pots[1:]
+            next_pots[-1] = float(last_potential)
+            non_terminal = 1.0 - dones
+            rewards = rewards + (self.cfg.gamma * next_pots * non_terminal - pots)
         adv, ret = compute_gae(
             rewards,
             values,
@@ -521,6 +553,7 @@ class PPOTrainer:
             gae_lambda=self.cfg.gae_lambda,
             last_value=last_value,
         )
+        ret = np.clip(ret, -1.0, 1.0)
         flat_records.extend(records)
         flat_adv.append(adv)
         flat_ret.append(ret)
@@ -573,6 +606,11 @@ class PPOTrainer:
                         log_prob=lp,
                         value=val,
                         privileged=step_out.privileged,
+                        potential=compute_step_potential(
+                            step_out.encoded_step,
+                            self.cfg.prize_shaping_coef,
+                            self.cfg.damage_shaping_coef,
+                        ),
                     )
                 )
                 collected += 1
@@ -590,6 +628,7 @@ class PPOTrainer:
 
         # Flush any truncated in-progress trajectories with critic bootstrap
         boot_vals = (0.0, 0.0)
+        boot_pots = (0.0, 0.0)
         if not step_out.done and step_out.encoded_step is not None:
             active_p = step_out.active_player
             actor_p = self.state.params if active_p == 0 else opp_params
@@ -597,9 +636,20 @@ class PPOTrainer:
                 actor_p, step_out.encoded_step, step_out.privileged
             )
             boot_vals = (boot_v, -boot_v) if active_p == 0 else (-boot_v, boot_v)
+            boot_pot = compute_step_potential(
+                step_out.encoded_step,
+                self.cfg.prize_shaping_coef,
+                self.cfg.damage_shaping_coef,
+            )
+            boot_pots = (boot_pot, -boot_pot) if active_p == 0 else (-boot_pot, boot_pot)
         for p in (0, 1):
             self._flush_segment(
-                p_bufs[p], flat_records, flat_adv, flat_ret, last_value=boot_vals[p]
+                p_bufs[p],
+                flat_records,
+                flat_adv,
+                flat_ret,
+                last_value=boot_vals[p],
+                last_potential=boot_pots[p],
             )
 
         adv_arr = np.concatenate(flat_adv, axis=0)

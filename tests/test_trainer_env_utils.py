@@ -847,6 +847,8 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
                 detach_obs_value=True,
                 reset_value_heads=True,
                 critic_warmup_updates=1,
+                prize_shaping_coef=0.25,
+                damage_shaping_coef=0.05,
                 seed=77,
                 output_dir=str(out_dir),
             )
@@ -890,6 +892,112 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
             rng_np = np.random.default_rng(0)
             sampled_vals = {float(pool.sample(rng_np, {"w": jax.numpy.asarray([-1.0])}, 0.0)["w"][0]) for _ in range(40)}
             self.assertIn(999.0, sampled_vals)
+
+    def test_potential_based_reward_shaping_telescopes_and_rewards_ko(self) -> None:
+        from ptcg.trainer.ppo_trainer import _PlayerStepRecord, compute_step_potential
+
+        def _make_enc(self_prizes: int, opp_prizes: int, self_dmg: float = 0.0, opp_dmg: float = 0.0) -> EncodedStep:
+            gs = np.zeros(27, dtype=np.float16)
+            gs[10] = np.float16(self_prizes / 6.0)
+            gs[15] = np.float16(opp_prizes / 6.0)
+            pkm = np.zeros((18, 23), dtype=np.float16)
+            pkm[0, 0] = np.float16(1.0)
+            pkm[0, 5] = np.float16(self_dmg / 400.0)
+            pkm[9, 0] = np.float16(1.0)
+            pkm[9, 5] = np.float16(opp_dmg / 400.0)
+            return EncodedStep(
+                global_scalars=gs,
+                global_cats=np.zeros(5, dtype=np.int16),
+                pkm_card_ids=np.zeros(18, dtype=np.int16),
+                pkm_tool_ids=np.zeros(18, dtype=np.int16),
+                pkm_feats=pkm,
+                hand_card_ids=np.zeros(24, dtype=np.int16),
+                hand_len=0,
+                self_discard_ids=np.zeros(60, dtype=np.int16),
+                self_discard_len=0,
+                opp_discard_ids=np.zeros(60, dtype=np.int16),
+                opp_discard_len=0,
+                deck_card_ids=np.zeros(32, dtype=np.int16),
+                deck_card_counts=np.zeros(32, dtype=np.float16),
+                opp_events=np.zeros((24, 7), dtype=np.int16),
+                opp_event_len=0,
+                opp_known_hand_ids=np.zeros(8, dtype=np.int16),
+                opp_known_hand_meta=np.zeros((8, 2), dtype=np.float16),
+                opp_known_hand_len=0,
+                option_feats=np.zeros((1, 11), dtype=np.int16),
+                min_count=1,
+                max_count=1,
+                has_synthetic_pass=False,
+            )
+
+        s_even = _make_enc(6, 6)
+        s_ko = _make_enc(4, 6)
+        s_opp_ko = _make_enc(6, 4)
+
+        self.assertAlmostEqual(compute_step_potential(s_even, 0.25, 0.05), 0.0, places=6)
+        pot_ko = compute_step_potential(s_ko, 0.25, 0.05)
+        self.assertAlmostEqual(pot_ko, 0.25 * (2.0 / 6.0), places=3)
+        self.assertAlmostEqual(compute_step_potential(s_opp_ko, 0.25, 0.05), -pot_ko, places=5)
+
+        # Verify telescoping property via PPOTrainer._flush_segment with gamma=1.0
+        dummy_trainer = PPOTrainer.__new__(PPOTrainer)
+        dummy_trainer.cfg = PPOTrainerConfig(
+            gamma=1.0,
+            gae_lambda=1.0,
+            prize_shaping_coef=0.25,
+            damage_shaping_coef=0.05,
+        )
+        records = [
+            _PlayerStepRecord(
+                obs={},
+                options={},
+                actions=np.zeros(4, dtype=np.int32),
+                action_mask=np.zeros(4, dtype=bool),
+                action_lens=1,
+                log_prob=0.0,
+                value=0.0,
+                privileged=None,
+                potential=compute_step_potential(s_even, 0.25, 0.05),
+                reward=0.0,
+                done=False,
+            ),
+            _PlayerStepRecord(
+                obs={},
+                options={},
+                actions=np.zeros(4, dtype=np.int32),
+                action_mask=np.zeros(4, dtype=bool),
+                action_lens=1,
+                log_prob=0.0,
+                value=0.0,
+                privileged=None,
+                potential=pot_ko,
+                reward=0.0,
+                done=False,
+            ),
+            _PlayerStepRecord(
+                obs={},
+                options={},
+                actions=np.zeros(4, dtype=np.int32),
+                action_mask=np.zeros(4, dtype=bool),
+                action_lens=1,
+                log_prob=0.0,
+                value=0.0,
+                privileged=None,
+                potential=pot_ko,
+                reward=1.0,
+                done=True,
+            ),
+        ]
+        flat_r: list[_PlayerStepRecord] = []
+        flat_adv: list[np.ndarray] = []
+        flat_ret: list[np.ndarray] = []
+        dummy_trainer._flush_segment(records, flat_r, flat_adv, flat_ret)
+
+        # Step 0 has non-zero advantage thanks to immediate KO shaping, and returns stay in [-1, 1]
+        self.assertAlmostEqual(float(flat_adv[0][0]), 1.0, places=5)
+        self.assertAlmostEqual(float(flat_adv[0][1]), 1.0 - pot_ko, places=5)
+        self.assertGreaterEqual(float(flat_ret[0].min()), -1.0)
+        self.assertLessEqual(float(flat_ret[0].max()), 1.0)
 
 
 if __name__ == "__main__":
