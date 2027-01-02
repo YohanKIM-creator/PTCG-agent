@@ -16,10 +16,12 @@ class BCLossConfig:
 
     policy_loss_type: str = "soft_ce"    # "soft_ce" | "bce" | "ar_ce"
     label_smoothing: float = 0.0
+    value_label_smoothing: float = 0.0
     value_loss_type: str = "bce"         # "bce" | "mse"
     value_loss_weight: float = 0.5
     priv_value_loss_weight: float = 0.5
     belief_loss_weight: float = 0.2
+    belief_loss_mode: str = "per_card"   # "per_card" | "sum" | "mean"
     entropy_coef: float = 0.0
     choice_only_policy_loss: bool = False
 
@@ -35,6 +37,14 @@ class BCLossConfig:
         if not (0.0 <= self.label_smoothing < 1.0):
             raise ValueError(
                 f"label_smoothing must be in [0, 1), got {self.label_smoothing}"
+            )
+        if not (0.0 <= self.value_label_smoothing < 1.0):
+            raise ValueError(
+                f"value_label_smoothing must be in [0, 1), got {self.value_label_smoothing}"
+            )
+        if self.belief_loss_mode not in ("per_card", "sum", "mean"):
+            raise ValueError(
+                f"belief_loss_mode must be 'per_card', 'sum', or 'mean', got {self.belief_loss_mode!r}"
             )
 
 
@@ -123,10 +133,13 @@ def compute_bc_loss_and_metrics(
     value_logit = outputs["value_logit"]                                 # [B]
     win_targets = targets["win_targets"].astype(jnp.float32)             # [B]
     round_rewards = targets["round_rewards"].astype(jnp.float32)         # [B]
+    eps_v = cfg.value_label_smoothing
+    smooth_win_targets = win_targets * (1.0 - eps_v) + 0.5 * eps_v
+    smooth_round_rewards = round_rewards * (1.0 - eps_v)
     if cfg.value_loss_type == "bce":
-        per_step_val = optax.sigmoid_binary_cross_entropy(value_logit, win_targets)
+        per_step_val = optax.sigmoid_binary_cross_entropy(value_logit, smooth_win_targets)
     else:
-        per_step_val = ((2.0 * jax.nn.sigmoid(value_logit) - 1.0) - round_rewards) ** 2
+        per_step_val = ((2.0 * jax.nn.sigmoid(value_logit) - 1.0) - smooth_round_rewards) ** 2
 
     batch_w = batch_mask.astype(jnp.float32)                             # [B]
     has_choice = targets["has_choice_mask"].astype(bool)                 # [B]
@@ -153,9 +166,9 @@ def compute_bc_loss_and_metrics(
     if "priv_value_logit" in outputs and cfg.priv_value_loss_weight > 0.0:
         priv_logit = outputs["priv_value_logit"]
         if cfg.value_loss_type == "bce":
-            per_step_priv = optax.sigmoid_binary_cross_entropy(priv_logit, win_targets)
+            per_step_priv = optax.sigmoid_binary_cross_entropy(priv_logit, smooth_win_targets)
         else:
-            per_step_priv = ((2.0 * jax.nn.sigmoid(priv_logit) - 1.0) - round_rewards) ** 2
+            per_step_priv = ((2.0 * jax.nn.sigmoid(priv_logit) - 1.0) - smooth_round_rewards) ** 2
         priv_val_loss_sum = jnp.sum(per_step_priv * batch_w)
         total_loss = total_loss + cfg.priv_value_loss_weight * (priv_val_loss_sum / val_w_sum)
 
@@ -177,7 +190,13 @@ def compute_bc_loss_and_metrics(
             outputs["belief_card_logits"],
             opp_hand_mh,
         )
-        per_step_belief = jnp.mean(belief_bce, axis=-1)                  # [B]
+        if cfg.belief_loss_mode == "sum":
+            per_step_belief = jnp.sum(belief_bce, axis=-1)               # [B]
+        elif cfg.belief_loss_mode == "per_card":
+            n_hand_cards = jnp.maximum(jnp.sum(opp_hand_mh, axis=-1), 1.0)
+            per_step_belief = jnp.sum(belief_bce, axis=-1) / n_hand_cards  # [B]
+        else:
+            per_step_belief = jnp.mean(belief_bce, axis=-1)              # [B]
         belief_loss_sum = jnp.sum(per_step_belief * priv_w)
         belief_weight_sum = priv_w.sum()
         total_loss = total_loss + cfg.belief_loss_weight * (belief_loss_sum / priv_w_sum)

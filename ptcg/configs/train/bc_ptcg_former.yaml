@@ -3,10 +3,12 @@ mode: bc
 loss:
   policy_loss_type: ar_ce      # Exact autoregressive teacher-forced CE for PTCG-Former
   label_smoothing: 0.0
+  value_label_smoothing: 0.1
   value_loss_type: bce         # bce | mse
-  value_loss_weight: 0.5
-  priv_value_loss_weight: 0.5  # Pretrain Asymmetric Critic V_priv on offline BC
-  belief_loss_weight: 0.2      # Auxiliary Opponent Belief Head -> backbone gradients
+  value_loss_weight: 0.1
+  priv_value_loss_weight: 0.1  # Pretrain Asymmetric Critic V_priv on offline BC
+  belief_loss_weight: 0.1      # Auxiliary Opponent Belief Head -> backbone gradients
+  belief_loss_mode: per_card
   entropy_coef: 0.0
   choice_only_policy_loss: false
 

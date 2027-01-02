@@ -322,6 +322,7 @@ class BaselinePolicyValueNet(nn.Module):
         # 10. Auxiliary Value Head -> value_logit [B], win_prob [B]
         # ------------------------------------------------------------------
         v_h = nn.silu(nn.Dense(cfg.d_model // 2)(h_state))
+        v_h = nn.Dropout(rate=cfg.dropout_rate)(v_h, deterministic=deterministic)
         value_logit = nn.Dense(1, name="value_head")(v_h)[..., 0]               # [B]
 
         return {

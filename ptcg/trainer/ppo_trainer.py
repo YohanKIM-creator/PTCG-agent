@@ -1,5 +1,6 @@
 """Online PPO League Self-Play trainer with Asymmetric Privileged Critic and KL-to-BC anchor."""
 
+import functools
 import json
 import logging
 import time
@@ -54,6 +55,14 @@ class PPOTrainerConfig:
     seed: int = 67
     save_interval_updates: int = 10
     output_dir: str = "outputs/ppo"
+    reset_value_heads: bool = False
+    critic_warmup_updates: int = 0
+
+    def __post_init__(self) -> None:
+        if self.critic_warmup_updates < 0:
+            raise ValueError(
+                f"critic_warmup_updates must be >= 0, got {self.critic_warmup_updates}"
+            )
 
 
 class PPOTrainState(train_state.TrainState):
@@ -165,15 +174,16 @@ class PPOTrainer:
         rng = jax.random.PRNGKey(cfg.seed)
         init_rng, dropout_rng, self._rollout_rng = jax.random.split(rng, 3)
 
+        critic_keys = ("obs_value_head", "priv_critic") if self.is_ptcg_former else ("value_head",)
         needs_fresh_init = init_params is None
-        if init_params is not None and self.is_ptcg_former and isinstance(init_params, dict):
+        if init_params is not None and isinstance(init_params, dict):
             missing_belief = self.model.cfg.use_belief_head and "belief_head" not in init_params
             missing_priv = (
                 self.model.cfg.use_priv_critic
                 and cfg.use_privileged_critic
                 and "priv_critic" not in init_params
             )
-            needs_fresh_init = missing_belief or missing_priv
+            needs_fresh_init = missing_belief or missing_priv or cfg.reset_value_heads
 
         if needs_fresh_init:
             step0 = self.env.reset()
@@ -217,6 +227,12 @@ class PPOTrainer:
                 )["params"]
             if init_params is None:
                 params = fresh_params
+            elif cfg.reset_value_heads:
+                filtered_init = {k: v for k, v in init_params.items() if k not in critic_keys}
+                params = {**fresh_params, **filtered_init}
+                logger.info(
+                    "Reset value heads (%s) from fresh initialization.", ", ".join(critic_keys)
+                )
             else:
                 params = {**fresh_params, **init_params}
         else:
@@ -298,10 +314,11 @@ class PPOTrainer:
                 2.0 * jax.nn.sigmoid(out["value_logit"]) - 1.0,
             )
 
-        @jax.jit
+        @functools.partial(jax.jit, static_argnames=("critic_only",))
         def _ppo_update_step(
             state: PPOTrainState,
             mb: dict[str, Any],
+            critic_only: bool = False,
         ) -> tuple[PPOTrainState, dict[str, jax.Array]]:
             step_rng, next_rng = jax.random.split(state.dropout_rng)
             obs = mb["obs"]
@@ -359,16 +376,13 @@ class PPOTrainer:
                 v_obs_pred = 2.0 * jax.nn.sigmoid(out["value_logit"]) - 1.0
                 v_loss = jnp.mean((v_obs_pred - mb["returns"]) ** 2)
 
-                total = pg_loss + cfg.value_coef * v_loss - cfg.entropy_coef * entropy
-
                 priv_v_loss = jnp.asarray(0.0, dtype=jnp.float32)
                 if "priv_value_logit" in out and cfg.priv_value_coef > 0.0:
                     priv_pred = 2.0 * jax.nn.sigmoid(out["priv_value_logit"]) - 1.0
                     priv_v_loss = jnp.mean((priv_pred - mb["returns"]) ** 2)
-                    total = total + cfg.priv_value_coef * priv_v_loss
 
                 kl_bc = jnp.asarray(0.0, dtype=jnp.float32)
-                if bc_anchor is not None and cfg.kl_bc_coef > 0.0:
+                if (not critic_only) and bc_anchor is not None and cfg.kl_bc_coef > 0.0:
                     if is_former:
                         bc_out = jax.lax.stop_gradient(
                             state.apply_fn(
@@ -388,7 +402,17 @@ class PPOTrainer:
                     bc_lp = jax.nn.log_softmax(bc_safe, axis=-1)
                     bc_p = jax.nn.softmax(bc_safe, axis=-1)
                     kl_bc = jnp.mean(jnp.sum(jnp.where(safe_mask, bc_p * (bc_lp - log_p0), 0.0), axis=-1))
-                    total = total + cfg.kl_bc_coef * kl_bc
+
+                if critic_only:
+                    total = cfg.value_coef * v_loss + cfg.priv_value_coef * priv_v_loss
+                else:
+                    total = (
+                        pg_loss
+                        + cfg.value_coef * v_loss
+                        + cfg.priv_value_coef * priv_v_loss
+                        - cfg.entropy_coef * entropy
+                        + cfg.kl_bc_coef * kl_bc
+                    )
 
                 approx_kl = jnp.mean(mb["old_log_prob"] - new_lp)
                 clip_frac = jnp.mean((jnp.abs(ratio - 1.0) > cfg.clip_eps).astype(jnp.float32))
@@ -404,7 +428,19 @@ class PPOTrainer:
                 }
 
             (_, metrics), grads = jax.value_and_grad(_loss_fn, has_aux=True)(state.params)
+            critic_key_set = {"obs_value_head", "priv_critic", "value_head"}
+            if critic_only and isinstance(grads, dict):
+                grads = {
+                    k: (v if k in critic_key_set else jax.tree_util.tree_map(jnp.zeros_like, v))
+                    for k, v in grads.items()
+                }
             new_state = state.apply_gradients(grads=grads).replace(dropout_rng=next_rng)
+            if critic_only and isinstance(state.params, dict) and isinstance(new_state.params, dict):
+                frozen_params = {
+                    k: (new_state.params[k] if k in critic_key_set else state.params[k])
+                    for k in new_state.params
+                }
+                new_state = new_state.replace(params=frozen_params)
             return new_state, metrics
 
         self._act_fn = _act_fn
@@ -599,6 +635,7 @@ class PPOTrainer:
         last_metrics: dict[str, float] = {}
 
         for update in range(1, self.cfg.num_updates + 1):
+            critic_only = update <= self.cfg.critic_warmup_updates
             rollout, r_stats = self._collect_rollout()
             n_samples = int(rollout["advantages"].shape[0])
             mb_size = min(self.cfg.minibatch_size, n_samples)
@@ -610,7 +647,9 @@ class PPOTrainer:
                     idx = perm[start : start + mb_size]
                     mb_np = jax.tree_util.tree_map(lambda arr: arr[idx], rollout)
                     mb_jax = to_jax_tree(mb_np)
-                    self.state, m = self._ppo_update_step(self.state, mb_jax)
+                    self.state, m = self._ppo_update_step(
+                        self.state, mb_jax, critic_only=critic_only
+                    )
                     for k, v in jax.device_get(m).items():
                         ep_metrics.setdefault(k, []).append(float(v))
 
@@ -621,7 +660,7 @@ class PPOTrainer:
             }
             self.exp_logger.log_metrics(last_metrics, step=update, prefix="ppo")
 
-            if update % self.cfg.league_snapshot_interval == 0:
+            if (not critic_only) and (update % self.cfg.league_snapshot_interval == 0):
                 self.league.add(self.state.params)
 
             if update % self.cfg.save_interval_updates == 0 or update == self.cfg.num_updates:

@@ -22,3 +22,5 @@ max_options: 64
 seed: ${seed}
 save_interval_updates: 10
 output_dir: ${output_dir}
+reset_value_heads: true
+critic_warmup_updates: 3

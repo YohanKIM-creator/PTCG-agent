@@ -449,6 +449,131 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
             self.assertTrue((out_dir / "checkpoints/last/params").exists())
             self.assertTrue((out_dir / "summary.json").exists())
 
+    def test_ppo_reset_value_heads_and_critic_warmup(self) -> None:
+        from ptcg.datasets.collate import collate_encoded_steps
+        from ptcg.utils.helpers import to_jax_tree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "ppo_warmup"
+            env = CabtEnv(
+                CabtEnvConfig(max_options=8),
+                raw_env_factory=lambda _cfg, _decks: _MockRawCabtEnv(self.decks, max_steps=6),
+            )
+            orig_reset = env.reset
+            env.reset = lambda decks=None: orig_reset(decks=self.decks if decks is None else decks)  # type: ignore[method-assign]
+
+            model = PTCGFormer(
+                PTCGFormerConfig(
+                    d_model=32,
+                    num_layers=1,
+                    num_heads=4,
+                    d_ff=64,
+                    d_ff_option=64,
+                    num_option_layers=1,
+                    num_priv_layers=1,
+                )
+            )
+            step0 = env.reset()
+            assert step0.encoded_step is not None
+            assert step0.privileged is not None
+            dummy = to_jax_tree(collate_encoded_steps([step0.encoded_step], max_options=8))
+            priv_arg = jax.tree_util.tree_map(lambda x: jax.numpy.asarray(x)[None, ...], step0.privileged)
+            bc_params = model.init(
+                jax.random.PRNGKey(0),
+                dummy["obs"],
+                dummy["options"],
+                action_targets={
+                    "action_indices": jax.numpy.zeros((1, 4), dtype=jax.numpy.int32),
+                    "action_lens": jax.numpy.ones((1,), dtype=jax.numpy.int32),
+                },
+                privileged=priv_arg,
+                deterministic=True,
+                run_training_heads=True,
+            )["params"]
+
+            ppo_cfg = PPOTrainerConfig(
+                num_updates=1,
+                steps_per_update=12,
+                ppo_epochs=2,
+                minibatch_size=6,
+                max_options=8,
+                league_snapshot_interval=1,
+                save_interval_updates=1,
+                output_dir=str(out_dir),
+                reset_value_heads=True,
+                critic_warmup_updates=1,
+                seed=123,
+            )
+            trainer = PPOTrainer(
+                model=model,
+                env=env,
+                cfg=ppo_cfg,
+                exp_logger=LocalJsonlLogger(out_dir),
+                init_params=bc_params,
+            )
+
+            # 1. reset_value_heads replaced obs_value_head & priv_critic while preserving policy/backbone
+            obs_val_diffs = [
+                float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+                for a, b in zip(
+                    jax.tree_util.tree_leaves(trainer.state.params["obs_value_head"]),
+                    jax.tree_util.tree_leaves(bc_params["obs_value_head"]),
+                )
+            ]
+            priv_diffs = [
+                float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+                for a, b in zip(
+                    jax.tree_util.tree_leaves(trainer.state.params["priv_critic"]),
+                    jax.tree_util.tree_leaves(bc_params["priv_critic"]),
+                )
+            ]
+            self.assertGreater(max(obs_val_diffs), 0.0)
+            self.assertGreater(max(priv_diffs), 0.0)
+            for a, b in zip(
+                jax.tree_util.tree_leaves(trainer.state.params["ent_block_0"]),
+                jax.tree_util.tree_leaves(bc_params["ent_block_0"]),
+            ):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+            for a, b in zip(
+                jax.tree_util.tree_leaves(trainer.state.params["ar_decoder"]),
+                jax.tree_util.tree_leaves(bc_params["ar_decoder"]),
+            ):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+            pre_obs_val = jax.tree_util.tree_map(np.asarray, trainer.state.params["obs_value_head"])
+            pre_priv = jax.tree_util.tree_map(np.asarray, trainer.state.params["priv_critic"])
+
+            # 2. Warmup update updates critics, freezes backbone/policy bit-for-bit, skips league add
+            trainer.fit()
+            for a, b in zip(
+                jax.tree_util.tree_leaves(trainer.state.params["ent_block_0"]),
+                jax.tree_util.tree_leaves(bc_params["ent_block_0"]),
+            ):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+            for a, b in zip(
+                jax.tree_util.tree_leaves(trainer.state.params["ar_decoder"]),
+                jax.tree_util.tree_leaves(bc_params["ar_decoder"]),
+            ):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+            post_obs_diffs = [
+                float(np.max(np.abs(np.asarray(a) - b)))
+                for a, b in zip(
+                    jax.tree_util.tree_leaves(trainer.state.params["obs_value_head"]),
+                    jax.tree_util.tree_leaves(pre_obs_val),
+                )
+            ]
+            post_priv_diffs = [
+                float(np.max(np.abs(np.asarray(a) - b)))
+                for a, b in zip(
+                    jax.tree_util.tree_leaves(trainer.state.params["priv_critic"]),
+                    jax.tree_util.tree_leaves(pre_priv),
+                )
+            ]
+            self.assertGreater(max(post_obs_diffs), 0.0)
+            self.assertGreater(max(post_priv_diffs), 0.0)
+            self.assertEqual(len(trainer.league), 1)
+
     def test_ptcg_former_full_bc_with_privileged_and_known_hand(self) -> None:
         from scripts.parse_replays import save_shard
 

@@ -372,7 +372,12 @@ class TestBaselineAndPTCGFormer(unittest.TestCase):
             float(jnp.max(jnp.abs(leaf)))
             for leaf in jax.tree_util.tree_leaves(priv_grads["priv_critic"])
         )
+        shared_vocab_grad_max = max(
+            float(jnp.max(jnp.abs(leaf)))
+            for leaf in jax.tree_util.tree_leaves(priv_grads["shared_vocab"])
+        )
         self.assertEqual(backbone_grad_max, 0.0)
+        self.assertEqual(shared_vocab_grad_max, 0.0)
         self.assertGreater(priv_critic_grad_max, 0.0)
 
         # 2. Belief head gradient flow: loss ONLY on belief_card_logits MUST update backbone!
@@ -426,6 +431,125 @@ class TestBaselineAndPTCGFormer(unittest.TestCase):
             self.assertTrue(bool(jnp.all(jnp.isfinite(leaf))))
         self.assertGreater(float(metrics["priv_value_loss_sum"]), 0.0)
         self.assertGreater(float(metrics["belief_loss_sum"]), 0.0)
+
+    def test_stop_grad_obs_value_belief_scale_and_value_smoothing(self) -> None:
+        cfg = PTCGFormerConfig(
+            d_model=64,
+            num_layers=2,
+            num_heads=4,
+            d_ff=128,
+            d_ff_option=128,
+            num_priv_layers=1,
+            stop_grad_obs_value=True,
+        )
+        model = PTCGFormer(cfg=cfg)
+        priv, priv_targets = _make_privileged_batch(4)
+        key = jax.random.PRNGKey(17)
+        variables = model.init(
+            key,
+            self.batch["obs"],
+            self.batch["options"],
+            action_targets=self.batch["targets"],
+            privileged=priv,
+            deterministic=True,
+            run_training_heads=True,
+        )
+        params = variables["params"]
+
+        # 1. stop_grad_obs_value=True isolates ent_block_0 from obs_value_head
+        def obs_val_only_loss(p: dict) -> jax.Array:
+            out = model.apply(
+                {"params": p},
+                self.batch["obs"],
+                self.batch["options"],
+                action_targets=self.batch["targets"],
+                privileged=priv,
+                deterministic=True,
+                run_training_heads=True,
+            )
+            return jnp.mean((out["win_prob"] - self.batch["targets"]["win_targets"]) ** 2)
+
+        obs_val_grads = jax.grad(obs_val_only_loss)(params)
+        obs_val_backbone_max = max(
+            float(jnp.max(jnp.abs(leaf)))
+            for leaf in jax.tree_util.tree_leaves(obs_val_grads["ent_block_0"])
+        )
+        self.assertEqual(obs_val_backbone_max, 0.0)
+
+        # belief_head must STILL backprop into ent_block_0 even when stop_grad_obs_value=True
+        def belief_only_loss(p: dict) -> jax.Array:
+            out = model.apply(
+                {"params": p},
+                self.batch["obs"],
+                self.batch["options"],
+                action_targets=self.batch["targets"],
+                privileged=priv,
+                deterministic=True,
+                run_training_heads=True,
+            )
+            return jnp.mean(
+                optax.sigmoid_binary_cross_entropy(
+                    out["belief_card_logits"], priv_targets["opp_hand_multi_hot"]
+                )
+            )
+
+        belief_grads = jax.grad(belief_only_loss)(params)
+        belief_backbone_max = max(
+            float(jnp.max(jnp.abs(leaf)))
+            for leaf in jax.tree_util.tree_leaves(belief_grads["ent_block_0"])
+        )
+        self.assertGreater(belief_backbone_max, 0.0)
+
+        # 2. Sparse prior init (< -3.0) & per_card belief_loss scale vs mean
+        out = model.apply(
+            variables,
+            self.batch["obs"],
+            self.batch["options"],
+            action_targets=self.batch["targets"],
+            privileged=priv,
+            deterministic=True,
+            run_training_heads=True,
+        )
+        self.assertTrue(bool(jnp.all(out["belief_card_logits"] < -3.0)))
+
+        loss_cfg_per_card = BCLossConfig(
+            policy_loss_type="ar_ce",
+            value_label_smoothing=0.0,
+            belief_loss_weight=0.1,
+            belief_loss_mode="per_card",
+        )
+        loss_cfg_mean = BCLossConfig(
+            policy_loss_type="ar_ce",
+            value_label_smoothing=0.0,
+            belief_loss_weight=0.1,
+            belief_loss_mode="mean",
+        )
+        _, m_per_card = compute_bc_loss_and_metrics(
+            out, self.batch, loss_cfg_per_card, privileged_targets=priv_targets
+        )
+        _, m_mean = compute_bc_loss_and_metrics(
+            out, self.batch, loss_cfg_mean, privileged_targets=priv_targets
+        )
+        agg_pc = aggregate_metric_sums({k: float(v) for k, v in m_per_card.items()})
+        agg_mn = aggregate_metric_sums({k: float(v) for k, v in m_mean.items()})
+        self.assertGreater(agg_pc["belief_loss"], 1.0)
+        self.assertLess(agg_pc["belief_loss"], 25.0)
+        self.assertGreater(agg_pc["belief_loss"], agg_mn["belief_loss"] * 100.0)
+
+        # 3. value_label_smoothing alters value_loss while preserving raw value_brier & value_acc
+        loss_cfg_smooth = BCLossConfig(
+            policy_loss_type="ar_ce",
+            value_label_smoothing=0.1,
+            belief_loss_weight=0.1,
+            belief_loss_mode="per_card",
+        )
+        _, m_smooth = compute_bc_loss_and_metrics(
+            out, self.batch, loss_cfg_smooth, privileged_targets=priv_targets
+        )
+        agg_sm = aggregate_metric_sums({k: float(v) for k, v in m_smooth.items()})
+        self.assertNotAlmostEqual(agg_sm["value_loss"], agg_pc["value_loss"], places=5)
+        self.assertAlmostEqual(agg_sm["value_brier"], agg_pc["value_brier"], places=6)
+        self.assertAlmostEqual(agg_sm["value_acc"], agg_pc["value_acc"], places=6)
 
     def test_autoregressive_decode_and_exact_logprob_consistency(self) -> None:
         cfg = PTCGFormerConfig(

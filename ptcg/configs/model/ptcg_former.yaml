@@ -40,3 +40,4 @@ use_ar_decoder: true
 use_opp_known_hand: true
 use_belief_head: true
 use_priv_critic: true
+stop_grad_obs_value: false

@@ -3,10 +3,12 @@ mode: bc
 loss:
   policy_loss_type: soft_ce    # soft_ce | bce | ar_ce
   label_smoothing: 0.0
+  value_label_smoothing: 0.1
   value_loss_type: bce         # bce | mse
-  value_loss_weight: 0.5
-  priv_value_loss_weight: 0.5
-  belief_loss_weight: 0.2
+  value_loss_weight: 0.1
+  priv_value_loss_weight: 0.1
+  belief_loss_weight: 0.1
+  belief_loss_mode: per_card
   entropy_coef: 0.0
   choice_only_policy_loss: false
 
