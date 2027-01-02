@@ -777,6 +777,112 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
         self.assertTrue(step_out.done)
         self.assertEqual(step_out.rewards, (1.0, -1.0))
 
+    def test_ppo_partial_privileged_critic_training_and_detach_obs_value(self) -> None:
+        from ptcg.datasets.collate import collate_encoded_steps
+        from ptcg.trainer.ppo_trainer import LeagueOpponentPool
+        from ptcg.utils.helpers import to_jax_tree
+
+        class _Turn1NoPrivEnv(_MockRawCabtEnv):
+            def reset(self) -> list[dict]:
+                state = super().reset()
+                # Simulate live cabt Turn 1 where inactive player has current=None -> privileged=None
+                state[1]["observation"] = {"current": None, "select": None, "logs": []}
+                return state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "ppo_partial_priv"
+            env = CabtEnv(
+                CabtEnvConfig(max_options=8),
+                raw_env_factory=lambda _cfg, _decks: _Turn1NoPrivEnv(self.decks, max_steps=6),
+            )
+            orig_reset = env.reset
+            env.reset = lambda decks=None: orig_reset(decks=self.decks if decks is None else decks)  # type: ignore[method-assign]
+
+            model = PTCGFormer(
+                PTCGFormerConfig(
+                    d_model=32,
+                    num_layers=1,
+                    num_heads=4,
+                    d_ff=64,
+                    d_ff_option=64,
+                    num_option_layers=1,
+                    num_priv_layers=1,
+                    stop_grad_obs_value=False,
+                )
+            )
+            # Initialize dummy BC params using a step that has privileged features
+            env.reset()
+            step1 = env.step([0])
+            assert step1.encoded_step is not None
+            assert step1.privileged is not None
+            dummy = to_jax_tree(collate_encoded_steps([step1.encoded_step], max_options=8))
+            priv_arg = jax.tree_util.tree_map(lambda x: jax.numpy.asarray(x)[None, ...], step1.privileged)
+            bc_params = model.init(
+                jax.random.PRNGKey(0),
+                dummy["obs"],
+                dummy["options"],
+                action_targets={
+                    "action_indices": jax.numpy.zeros((1, 4), dtype=jax.numpy.int32),
+                    "action_lens": jax.numpy.ones((1,), dtype=jax.numpy.int32),
+                },
+                privileged=priv_arg,
+                deterministic=True,
+                run_training_heads=True,
+            )["params"]
+
+            ppo_cfg = PPOTrainerConfig(
+                num_updates=1,
+                steps_per_update=12,
+                ppo_epochs=2,
+                minibatch_size=6,
+                max_options=8,
+                detach_obs_value=True,
+                reset_value_heads=True,
+                critic_warmup_updates=1,
+                seed=77,
+                output_dir=str(out_dir),
+            )
+            trainer = PPOTrainer(
+                model=model,
+                env=env,
+                cfg=ppo_cfg,
+                exp_logger=LocalJsonlLogger(out_dir),
+                init_params=bc_params,
+                bc_anchor_params=bc_params,
+            )
+            self.assertTrue(trainer.model.cfg.stop_grad_obs_value)
+
+            pre_priv = jax.tree_util.tree_map(np.asarray, trainer.state.params["priv_critic"])
+            summary = trainer.fit()
+
+            # priv_valid_frac < 1.0 (turn 1 lacked priv), yet priv_value_loss > 0 and priv_critic updated!
+            self.assertGreater(summary["last_metrics"]["priv_valid_frac"], 0.0)
+            self.assertLess(summary["last_metrics"]["priv_valid_frac"], 1.0)
+            self.assertGreater(summary["last_metrics"]["priv_value_loss"], 0.0)
+            post_priv_diffs = [
+                float(np.max(np.abs(np.asarray(a) - b)))
+                for a, b in zip(
+                    jax.tree_util.tree_leaves(trainer.state.params["priv_critic"]),
+                    jax.tree_util.tree_leaves(pre_priv),
+                )
+            ]
+            self.assertGreater(max(post_priv_diffs), 0.0)
+            for a, b in zip(
+                jax.tree_util.tree_leaves(trainer.state.params["ent_block_0"]),
+                jax.tree_util.tree_leaves(bc_params["ent_block_0"]),
+            ):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+            # LeagueOpponentPool retains anchor permanently even after > max_size snapshots
+            anchor = {"w": jax.numpy.asarray([999.0])}
+            pool = LeagueOpponentPool(max_size=2, anchor_params=anchor)
+            for k in range(5):
+                pool.add({"w": jax.numpy.asarray([float(k)])})
+            self.assertEqual(len(pool), 3)
+            rng_np = np.random.default_rng(0)
+            sampled_vals = {float(pool.sample(rng_np, {"w": jax.numpy.asarray([-1.0])}, 0.0)["w"][0]) for _ in range(40)}
+            self.assertIn(999.0, sampled_vals)
+
 
 if __name__ == "__main__":
     unittest.main()

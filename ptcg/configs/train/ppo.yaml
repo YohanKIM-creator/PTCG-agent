@@ -13,7 +13,7 @@ clip_eps: 0.2
 value_coef: 0.5
 priv_value_coef: 0.5
 entropy_coef: 0.001
-kl_bc_coef: 0.15
+kl_bc_coef: 0.10
 use_privileged_critic: true
 league_snapshot_interval: 10
 max_league_size: 8
@@ -24,3 +24,4 @@ save_interval_updates: 10
 output_dir: ${output_dir}
 reset_value_heads: true
 critic_warmup_updates: 5
+detach_obs_value: true
