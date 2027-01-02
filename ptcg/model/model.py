@@ -6,6 +6,7 @@ Matches docs/assets/main_model_architecture.png and the three component deep-div
   3. Training-Only Privileged Branch (Asymmetric Critic V_priv w/ stop_grad + Aux Belief Head)
 """
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -98,6 +99,7 @@ class PTCGFormerConfig:
     use_opp_known_hand: bool = True
     use_belief_head: bool = True
     use_priv_critic: bool = True
+    stop_grad_obs_value: bool = False
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
@@ -850,6 +852,8 @@ class _ObservationalValueHead(nn.Module):
     """Inference-legal value head reading [h_cls, AttnPool(H_ent)]."""
 
     d_model: int
+    dropout_rate: float = 0.1
+    stop_grad_value: bool = False
 
     @nn.compact
     def __call__(
@@ -857,12 +861,16 @@ class _ObservationalValueHead(nn.Module):
         h_cls: jax.Array,
         h_ent: jax.Array,
         ent_mask: jax.Array,
+        deterministic: bool = True,
     ) -> tuple[jax.Array, jax.Array]:
         h_pool = AttentionPool(d_model=self.d_model, num_heads=4, name="obs_val_pool")(
             h_ent, ent_mask
         )                                                                       # [B, d]
         v_in = jnp.concatenate([h_cls, h_pool], axis=-1)                        # [B, 2*d]
+        if self.stop_grad_value:
+            v_in = jax.lax.stop_gradient(v_in)
         h = nn.silu(nn.Dense(self.d_model // 2, name="val_fc1")(v_in))
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
         value_logit = nn.Dense(1, name="val_fc2")(h)[..., 0]                    # [B]
         return value_logit, h_pool
 
@@ -872,12 +880,24 @@ class _OpponentBeliefHead(nn.Module):
 
     d_model: int
     belief_vocab_size: int
+    dropout_rate: float = 0.1
 
     @nn.compact
-    def __call__(self, h_cls: jax.Array, h_pool: jax.Array) -> jax.Array:
+    def __call__(
+        self,
+        h_cls: jax.Array,
+        h_pool: jax.Array,
+        deterministic: bool = True,
+    ) -> jax.Array:
         # Gradients intentionally flow back into h_cls & H_ent to teach deduction!
         h = nn.silu(nn.Dense(self.d_model, name="belief_fc1")(jnp.concatenate([h_cls, h_pool], axis=-1)))
-        return nn.Dense(self.belief_vocab_size, name="belief_logits")(h)        # [B, V_belief]
+        h = nn.Dropout(rate=self.dropout_rate)(h, deterministic=deterministic)
+        prior_bias = -math.log(max(self.belief_vocab_size / 5.0, 2.0))
+        return nn.Dense(
+            self.belief_vocab_size,
+            bias_init=nn.initializers.constant(prior_bias),
+            name="belief_logits",
+        )(h)                                                                    # [B, V_belief]
 
 
 class _PrivilegedAsymmetricCritic(nn.Module):
@@ -913,12 +933,18 @@ class _PrivilegedAsymmetricCritic(nn.Module):
             return tok + nn.Dense(d, use_bias=False, name=f"priv_z_{zone_id}")(z)
 
         # 1. Opponent True Hand [B, 24]
-        opp_hand_tok = _tag(nn.Dense(d, name="priv_hand_proj")(emb.card(privileged["opp_hand_ids"])), 0)
+        opp_hand_tok = _tag(
+            nn.Dense(d, name="priv_hand_proj")(jax.lax.stop_gradient(emb.card(privileged["opp_hand_ids"]))),
+            0,
+        )
         opp_hand_mask = privileged["opp_hand_mask"]
 
         # 2. Opponent Remaining Deck [B, 32]
         opp_deck_cnts = jnp.maximum(privileged["opp_deck_counts"].astype(jnp.float32), 0.0)[..., None]
-        opp_deck_in = jnp.concatenate([emb.card(privileged["opp_deck_ids"]), opp_deck_cnts], axis=-1)
+        opp_deck_in = jnp.concatenate(
+            [jax.lax.stop_gradient(emb.card(privileged["opp_deck_ids"])), opp_deck_cnts],
+            axis=-1,
+        )
         opp_deck_tok = _tag(nn.silu(nn.Dense(d, name="priv_deck_proj")(opp_deck_in)), 1)
         opp_deck_mask = privileged["opp_deck_mask"]
 
@@ -926,7 +952,10 @@ class _PrivilegedAsymmetricCritic(nn.Module):
         toks = [opp_hand_tok, opp_deck_tok]
         masks = [opp_hand_mask, opp_deck_mask]
         if "own_prize_ids" in privileged and "own_prize_mask" in privileged:
-            prize_tok = _tag(nn.Dense(d, name="priv_prize_proj")(emb.card(privileged["own_prize_ids"])), 2)
+            prize_tok = _tag(
+                nn.Dense(d, name="priv_prize_proj")(jax.lax.stop_gradient(emb.card(privileged["own_prize_ids"]))),
+                2,
+            )
             toks.append(prize_tok)
             masks.append(privileged["own_prize_mask"])
 
@@ -969,6 +998,7 @@ class _PrivilegedAsymmetricCritic(nn.Module):
         p_pool = AttentionPool(d_model=d, num_heads=4, name="priv_pool")(p_tok, p_mask)
         v_in = jnp.concatenate([h_cls_sg, p_pool], axis=-1)                     # [B, 2*d]
         v_h = nn.silu(nn.Dense(d // 2, name="priv_val_fc1")(v_in))
+        v_h = nn.Dropout(rate=self.dropout_rate)(v_h, deterministic=deterministic)
         return nn.Dense(1, name="priv_val_fc2")(v_h)[..., 0]                    # [B]
 
 
@@ -1034,11 +1064,17 @@ class PTCGFormer(nn.Module):
             max_action_len=cfg.max_action_len,
             name="ar_decoder",
         )
-        self.obs_value_head = _ObservationalValueHead(d_model=cfg.d_model, name="obs_value_head")
+        self.obs_value_head = _ObservationalValueHead(
+            d_model=cfg.d_model,
+            dropout_rate=cfg.dropout_rate,
+            stop_grad_value=cfg.stop_grad_obs_value,
+            name="obs_value_head",
+        )
         self.belief_head = (
             _OpponentBeliefHead(
                 d_model=cfg.d_model,
                 belief_vocab_size=cfg.belief_vocab_size,
+                dropout_rate=cfg.dropout_rate,
                 name="belief_head",
             )
             if cfg.use_belief_head
@@ -1146,13 +1182,17 @@ class PTCGFormer(nn.Module):
         out["raw_logits"] = raw_logits                                          # [B, K]
         out["logits"] = jnp.where(opt_mask, raw_logits, -1e9)                   # [B, K]
 
-        value_logit, h_pool = self.obs_value_head(h_cls, h_ent, ent_mask)
+        value_logit, h_pool = self.obs_value_head(
+            h_cls, h_ent, ent_mask, deterministic=deterministic
+        )
         out["value_logit"] = value_logit                                        # [B]
         out["win_prob"] = jax.nn.sigmoid(value_logit)                           # [B]
 
         if run_training_heads:
             if self.belief_head is not None:
-                out["belief_card_logits"] = self.belief_head(h_cls, h_pool)     # [B, V_belief]
+                out["belief_card_logits"] = self.belief_head(
+                    h_cls, h_pool, deterministic=deterministic
+                )                                                               # [B, V_belief]
             if self.priv_critic is not None and privileged is not None:
                 priv_logit = self.priv_critic(
                     privileged=privileged,
@@ -1187,7 +1227,9 @@ class PTCGFormer(nn.Module):
             rng=rng,
             deterministic=deterministic,
         )
-        value_logit, _ = self.obs_value_head(enc["h_cls"], enc["h_ent"], enc["ent_mask"])
+        value_logit, _ = self.obs_value_head(
+            enc["h_cls"], enc["h_ent"], enc["ent_mask"], deterministic=deterministic
+        )
         return {
             **dec,
             "value_logit": value_logit,
