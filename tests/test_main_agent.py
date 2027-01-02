@@ -644,6 +644,92 @@ class TestMainAgentAndRegressions(unittest.TestCase):
             self.assertEqual(summary["num_updates"], 1)
             self.assertTrue(np.isfinite(summary["last_metrics"]["total_loss"]))
 
+    def test_main_exec_without_file_and_portable_checkpoint(self) -> None:
+        import os
+
+        from ptcg.utils import load_deck_csv, save_portable_checkpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = PTCGFormer(
+                PTCGFormerConfig(
+                    d_model=32,
+                    num_layers=1,
+                    num_heads=4,
+                    d_ff=64,
+                    d_ff_option=64,
+                    num_option_layers=1,
+                    num_priv_layers=1,
+                )
+            )
+            env = CabtEnv(
+                CabtEnvConfig(max_options=8),
+                raw_env_factory=lambda _cfg, decks: _RealStep0MockRawEnv(decks),
+            )
+            step0 = env.reset(decks=self.decks)
+            assert step0.encoded_step is not None
+            from ptcg.datasets.collate import collate_encoded_steps
+            from ptcg.utils.helpers import to_jax_tree
+
+            dummy = to_jax_tree(collate_encoded_steps([step0.encoded_step], max_options=8))
+            priv = {
+                "opp_hand_ids": jnp.zeros((1, 24), dtype=jnp.int32),
+                "opp_hand_mask": jnp.zeros((1, 24), dtype=bool),
+                "opp_deck_ids": jnp.zeros((1, 32), dtype=jnp.int32),
+                "opp_deck_counts": jnp.zeros((1, 32), dtype=jnp.float32),
+                "opp_deck_mask": jnp.zeros((1, 32), dtype=bool),
+            }
+            params = model.init(
+                jax.random.PRNGKey(0),
+                dummy["obs"],
+                dummy["options"],
+                action_targets={
+                    "action_indices": jnp.zeros((1, 4), dtype=jnp.int32),
+                    "action_lens": jnp.ones((1,), dtype=jnp.int32),
+                },
+                privileged=priv,
+                deterministic=True,
+                run_training_heads=True,
+            )["params"]
+
+            port_dir = root / "portable_ckpt"
+            save_portable_checkpoint(
+                port_dir,
+                params,
+                config={"model": {"name": "ptcg_former", "d_model": 32, "num_layers": 1, "num_heads": 4, "d_ff": 64, "d_ff_option": 64, "num_option_layers": 1, "num_priv_layers": 1}},
+                inference_only=True,
+            )
+            self.assertTrue((port_dir / "params.npz").exists())
+            self.assertTrue((port_dir / "tree_paths.json").exists())
+
+            restored, _, _ = load_checkpoint(port_dir, inference_only=True)
+            self.assertNotIn("belief_head", restored)
+            self.assertNotIn("priv_critic", restored)
+
+            repo_root = Path(__file__).resolve().parents[1]
+            meta07_path = repo_root / "decks/meta_pool/meta_07.csv"
+            expected_deck = load_deck_csv(meta07_path)
+
+            prev_ckpt = os.environ.get("PTCG_CHECKPOINT_DIR")
+            prev_deck = os.environ.get("PTCG_DECK_PATH")
+            os.environ["PTCG_CHECKPOINT_DIR"] = str(port_dir)
+            os.environ["PTCG_DECK_PATH"] = str(meta07_path)
+            try:
+                ns: dict = {}
+                exec(compile((repo_root / "main.py").read_text(encoding="utf-8"), "main.py", "exec"), ns)
+                self.assertNotIn("__file__", ns)
+                deck_out = ns["agent"]({"current": None, "select": None, "step": 0})
+                self.assertEqual(deck_out, expected_deck)
+            finally:
+                if prev_ckpt is None:
+                    os.environ.pop("PTCG_CHECKPOINT_DIR", None)
+                else:
+                    os.environ["PTCG_CHECKPOINT_DIR"] = prev_ckpt
+                if prev_deck is None:
+                    os.environ.pop("PTCG_DECK_PATH", None)
+                else:
+                    os.environ["PTCG_DECK_PATH"] = prev_deck
+
 
 if __name__ == "__main__":
     unittest.main()

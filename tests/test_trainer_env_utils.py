@@ -493,6 +493,7 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
                 run_training_heads=True,
             )["params"]
 
+            backup_dir = Path(tmp) / "ppo_backup"
             ppo_cfg = PPOTrainerConfig(
                 num_updates=1,
                 steps_per_update=12,
@@ -502,6 +503,7 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
                 league_snapshot_interval=1,
                 save_interval_updates=1,
                 output_dir=str(out_dir),
+                backup_dir=str(backup_dir),
                 reset_value_heads=True,
                 critic_warmup_updates=1,
                 seed=123,
@@ -577,6 +579,12 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
             self.assertGreater(max(post_obs_diffs), 0.0)
             self.assertGreater(max(post_priv_diffs), 0.0)
             self.assertEqual(len(trainer.league), 1)
+            self.assertTrue((backup_dir / "checkpoints/last/params.npz").exists())
+            self.assertTrue((backup_dir / "checkpoints/last/tree_paths.json").exists())
+            self.assertTrue((backup_dir / "summary.json").exists())
+            restored_backup, _, _ = load_checkpoint(backup_dir / "checkpoints/last")
+            self.assertIn("priv_critic", restored_backup)
+            self.assertIn("obs_value_head", restored_backup)
 
     def test_ptcg_former_full_bc_with_privileged_and_known_hand(self) -> None:
         from scripts.parse_replays import save_shard

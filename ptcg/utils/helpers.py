@@ -6,7 +6,6 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-import optax
 
 
 def to_jax_tree(tree: Any) -> Any:
@@ -34,6 +33,8 @@ def build_warmup_cosine_schedule(
     min_lr_ratio: float = 0.05,
 ) -> Any:
     """Create a warmup + cosine decay schedule, handling short smoke runs safely."""
+    import optax
+
     if total_steps > warmup_steps and warmup_steps > 0:
         return optax.warmup_cosine_decay_schedule(
             init_value=lr * 0.05,

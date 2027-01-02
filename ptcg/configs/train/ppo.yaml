@@ -22,6 +22,7 @@ max_options: 64
 seed: ${seed}
 save_interval_updates: 10
 output_dir: ${output_dir}
+backup_dir: null
 reset_value_heads: true
 critic_warmup_updates: 5
 detach_obs_value: true

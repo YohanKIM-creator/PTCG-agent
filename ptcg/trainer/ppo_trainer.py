@@ -3,6 +3,7 @@
 import functools
 import json
 import logging
+import shutil
 import time
 from collections import deque
 from dataclasses import asdict, dataclass, replace
@@ -23,7 +24,7 @@ from ptcg.loss.loss import _compute_ar_policy_loss
 from ptcg.model.baseline import BaselinePolicyValueNet
 from ptcg.model.common import count_parameters, make_safe_mask
 from ptcg.model.model import PTCGFormer
-from ptcg.utils.checkpoint import save_checkpoint
+from ptcg.utils.checkpoint import save_checkpoint, save_portable_checkpoint
 from ptcg.utils.helpers import to_jax_tree, weight_decay_mask
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,7 @@ class PPOTrainerConfig:
     seed: int = 67
     save_interval_updates: int = 10
     output_dir: str = "outputs/ppo"
+    backup_dir: str | None = None
     reset_value_heads: bool = False
     critic_warmup_updates: int = 0
     detach_obs_value: bool = True
@@ -646,6 +648,33 @@ class PPOTrainer:
         }
         return rollout, rollout_stats
 
+    def _sync_backup(
+        self,
+        update: int,
+        metrics: dict[str, float],
+        *,
+        include_checkpoint: bool = True,
+    ) -> None:
+        if not self.cfg.backup_dir:
+            return
+        try:
+            dst = Path(self.cfg.backup_dir)
+            dst.mkdir(parents=True, exist_ok=True)
+            if include_checkpoint:
+                save_portable_checkpoint(
+                    dst / "checkpoints" / "last",
+                    self.state.params,
+                    config=self.full_config,
+                    metrics={"update": update, **metrics},
+                    inference_only=False,
+                )
+            for fname in ("config.yaml", "run_params.json", "metrics.jsonl", "summary.json"):
+                src_file = self.output_dir / fname
+                if src_file.exists():
+                    shutil.copy2(src_file, dst / fname)
+        except Exception as exc:
+            logger.warning("Backup to %s failed: %s", self.cfg.backup_dir, exc)
+
     def fit(self) -> dict[str, Any]:
         """Run online PPO self-play training updates and save checkpoints."""
         logger.info(
@@ -719,6 +748,7 @@ class PPOTrainer:
                     config=self.full_config,
                     metrics={"update": update, **last_metrics},
                 )
+                self._sync_backup(update, last_metrics, include_checkpoint=True)
 
         self.exp_logger.close()
         summary = {
@@ -732,4 +762,5 @@ class PPOTrainer:
         (self.output_dir / "summary.json").write_text(
             json.dumps(summary, indent=2), encoding="utf-8"
         )
+        self._sync_backup(self.cfg.num_updates, last_metrics, include_checkpoint=False)
         return summary

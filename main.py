@@ -12,7 +12,12 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-_ROOT_DIR = Path(__file__).resolve().parent
+if "__file__" in globals():
+    _ROOT_DIR = Path(__file__).resolve().parent
+elif Path("/kaggle_simulations/agent").exists():
+    _ROOT_DIR = Path("/kaggle_simulations/agent")
+else:
+    _ROOT_DIR = Path.cwd().resolve()
 if str(_ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(_ROOT_DIR))
 
@@ -71,19 +76,25 @@ def _filter_dataclass_kwargs(cls: type[Any], raw: dict[str, Any]) -> dict[str, A
     return {k: v for k, v in raw.items() if k in valid_names}
 
 
+def _has_checkpoint_weights(path: Path) -> bool:
+    return (path / "params.npz").exists() or (path / "params").exists()
+
+
 def _resolve_checkpoint_dir(explicit: str | Path | None = None) -> Path:
     if explicit is not None:
         path = Path(explicit)
-        if not (path / "params").exists():
-            raise FileNotFoundError(f"Checkpoint params directory not found at {path / 'params'}")
+        if not _has_checkpoint_weights(path):
+            raise FileNotFoundError(
+                f"Checkpoint weights (params.npz or params/) not found at {path}"
+            )
         return path
 
     env_dir = os.environ.get("PTCG_CHECKPOINT_DIR")
     if env_dir:
         path = Path(env_dir)
-        if not (path / "params").exists():
+        if not _has_checkpoint_weights(path):
             raise FileNotFoundError(
-                f"PTCG_CHECKPOINT_DIR={env_dir!r} does not contain a 'params' directory"
+                f"PTCG_CHECKPOINT_DIR={env_dir!r} does not contain params.npz or params/"
             )
         return path
 
@@ -97,12 +108,12 @@ def _resolve_checkpoint_dir(explicit: str | Path | None = None) -> Path:
         for rel in _DEFAULT_CHECKPOINT_CANDIDATES:
             cand = base / rel
             checked.append(cand)
-            if (cand / "params").exists():
+            if _has_checkpoint_weights(cand):
                 return cand
 
     searched = ", ".join(str(p) for p in checked)
     raise FileNotFoundError(
-        f"No Orbax checkpoint found. Pass checkpoint_dir or set PTCG_CHECKPOINT_DIR. Checked: {searched}"
+        f"No checkpoint found. Pass checkpoint_dir or set PTCG_CHECKPOINT_DIR. Checked: {searched}"
     )
 
 
