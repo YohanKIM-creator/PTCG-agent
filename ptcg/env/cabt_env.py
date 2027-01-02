@@ -1,5 +1,6 @@
 """Online simulation wrapper around Kaggle's `cabt` Pokémon TCG environment."""
 
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,10 @@ class CabtEnvConfig:
     env_name: str = "cabt"
     max_options: int = 64
     deck_paths: tuple[str, str] | None = None
+    self_deck_path: str | None = None
+    opp_deck_pool_dir: str | None = None
+    opp_deck_weighted: bool = True
+    seed: int = 67
     parser_cfg: ParserConfig = field(default_factory=ParserConfig)
     debug: bool = False
 
@@ -142,16 +147,72 @@ class CabtEnv:
         self._last_round: int = 1
         self._last_wins: tuple[int, int] = (0, 0)
         self._done: bool = False
+        self._rng = np.random.default_rng(cfg.seed)
+        self._self_deck_cache: list[int] | None = None
+        self._opp_deck_pool: list[tuple[str, list[int]]] | None = None
+        self._opp_deck_probs: np.ndarray | None = None
+        self._last_opp_deck_name: str | None = None
+
+    def _load_opp_deck_pool(self) -> tuple[list[tuple[str, list[int]]], np.ndarray | None]:
+        if self._opp_deck_pool is not None:
+            return self._opp_deck_pool, self._opp_deck_probs
+
+        assert self.cfg.opp_deck_pool_dir is not None
+        pool_dir = Path(self.cfg.opp_deck_pool_dir)
+        csv_paths = sorted(pool_dir.glob("*.csv"))
+        if not csv_paths:
+            raise ValueError(f"No deck CSV files found in opp_deck_pool_dir={pool_dir}")
+
+        pool = [(p.name, load_deck_csv(p)) for p in csv_paths]
+        probs: np.ndarray | None = None
+        manifest_path = pool_dir / "manifest.json"
+        if self.cfg.opp_deck_weighted and manifest_path.exists():
+            raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            count_by_file = {
+                str(entry["file"]): max(float(entry.get("count", 1.0)), 1.0)
+                for entry in raw_manifest
+                if isinstance(entry, dict) and "file" in entry
+            }
+            weights = np.asarray(
+                [count_by_file.get(name, 1.0) for name, _ in pool],
+                dtype=np.float64,
+            )
+            total_w = float(weights.sum())
+            if total_w > 0.0:
+                probs = weights / total_w
+
+        self._opp_deck_pool = pool
+        self._opp_deck_probs = probs
+        return pool, probs
 
     def _resolve_decks(self, decks: Sequence[Sequence[int]] | None) -> list[list[int]]:
         if decks is not None:
             resolved = [list(map(int, d)) for d in decks]
             if len(resolved) != 2 or any(len(d) != 60 for d in resolved):
                 raise ValueError("Expected two 60-card decks")
+            self._last_opp_deck_name = None
             return resolved
+        if self.cfg.opp_deck_pool_dir is not None:
+            if self._self_deck_cache is None:
+                if self.cfg.self_deck_path is not None:
+                    self._self_deck_cache = load_deck_csv(Path(self.cfg.self_deck_path))
+                elif self.cfg.deck_paths is not None:
+                    self._self_deck_cache = load_deck_csv(Path(self.cfg.deck_paths[0]))
+                else:
+                    raise ValueError(
+                        "self_deck_path (or deck_paths[0]) must be set when using opp_deck_pool_dir"
+                    )
+            pool, probs = self._load_opp_deck_pool()
+            idx = int(self._rng.choice(len(pool), p=probs))
+            opp_name, opp_deck = pool[idx]
+            self._last_opp_deck_name = opp_name
+            return [list(self._self_deck_cache), list(opp_deck)]
         if self.cfg.deck_paths is not None:
+            self._last_opp_deck_name = None
             return [load_deck_csv(Path(p)) for p in self.cfg.deck_paths]
-        raise ValueError("Decks must be passed to reset() or configured via cfg.deck_paths")
+        raise ValueError(
+            "Decks must be passed to reset() or configured via cfg.deck_paths or self_deck_path + opp_deck_pool_dir"
+        )
 
     @staticmethod
     def _find_active_player(state: list[dict[str, Any]]) -> int | None:
@@ -174,6 +235,9 @@ class CabtEnv:
             r0 = float(state[0].get("reward") or 0.0)
             r1 = float(state[1].get("reward") or 0.0)
             final_rewards = round_rewards if round_done else (r0, r1)
+            info: dict[str, Any] = {"round": self._last_round, "wins": self._last_wins}
+            if self._last_opp_deck_name is not None:
+                info["opp_deck"] = self._last_opp_deck_name
             return EnvStepOutput(
                 active_player=self._active_player,
                 encoded_step=None,
@@ -181,7 +245,7 @@ class CabtEnv:
                 rewards=final_rewards,
                 round_done=True,
                 done=True,
-                info={"round": self._last_round, "wins": self._last_wins},
+                info=info,
             )
 
         assert self._trackers is not None
@@ -200,6 +264,10 @@ class CabtEnv:
         self._last_round = int(cur["round"])
         self._last_wins = (int(cur["players"][0]["win"]), int(cur["players"][1]["win"]))
 
+        info = {"round": self._last_round, "wins": self._last_wins}
+        if self._last_opp_deck_name is not None:
+            info["opp_deck"] = self._last_opp_deck_name
+
         return EnvStepOutput(
             active_player=active,
             encoded_step=enc_step,
@@ -207,7 +275,7 @@ class CabtEnv:
             rewards=round_rewards,
             round_done=round_done,
             done=False,
-            info={"round": self._last_round, "wins": self._last_wins},
+            info=info,
         )
 
     def reset(self, decks: Sequence[Sequence[int]] | None = None) -> EnvStepOutput:

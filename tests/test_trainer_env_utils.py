@@ -670,6 +670,89 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
             self.assertGreater(summary["last_train_metrics"]["belief_loss"], 0.0)
             self.assertTrue(np.isfinite(summary["best_val_metrics"]["top1_acc"]))
 
+    def test_cabt_env_opponent_deck_pool_sampling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self_deck = [10 + (i % 12) for i in range(60)]
+            self_path = root / "self_deck.csv"
+            self_path.write_text("\n".join(str(x) for x in self_deck) + "\n", encoding="utf-8")
+
+            pool_dir = root / "opp_pool"
+            pool_dir.mkdir()
+            opp_decks = {
+                "meta_a.csv": [100 + (i % 10) for i in range(60)],
+                "meta_b.csv": [200 + (i % 10) for i in range(60)],
+                "meta_c.csv": [300 + (i % 10) for i in range(60)],
+            }
+            for name, deck in opp_decks.items():
+                (pool_dir / name).write_text("\n".join(str(x) for x in deck) + "\n", encoding="utf-8")
+            (pool_dir / "manifest.json").write_text(
+                json.dumps(
+                    [
+                        {"file": "meta_a.csv", "count": 100},
+                        {"file": "meta_b.csv", "count": 50},
+                        {"file": "meta_c.csv", "count": 10},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+
+            seen_resets: list[tuple[list[int], list[int]]] = []
+
+            def _capture_factory(_cfg: CabtEnvConfig, decks: list[list[int]]) -> _MockRawCabtEnv:
+                seen_resets.append((list(decks[0]), list(decks[1])))
+                return _MockRawCabtEnv(decks, max_steps=4)
+
+            env_weighted = CabtEnv(
+                CabtEnvConfig(
+                    max_options=16,
+                    self_deck_path=str(self_path),
+                    opp_deck_pool_dir=str(pool_dir),
+                    opp_deck_weighted=True,
+                    seed=42,
+                ),
+                raw_env_factory=_capture_factory,
+            )
+            opp_names: set[str] = set()
+            valid_opp_decks = list(opp_decks.values())
+            for _ in range(20):
+                out = env_weighted.reset()
+                self.assertIn("opp_deck", out.info)
+                opp_names.add(str(out.info["opp_deck"]))
+                d0, d1 = seen_resets[-1]
+                self.assertEqual(d0, self_deck)
+                self.assertIn(d1, valid_opp_decks)
+            self.assertGreaterEqual(len(opp_names), 2)
+
+            # Uniform sampling (opp_deck_weighted=False)
+            seen_uniform: list[str] = []
+            env_uniform = CabtEnv(
+                CabtEnvConfig(
+                    max_options=16,
+                    self_deck_path=str(self_path),
+                    opp_deck_pool_dir=str(pool_dir),
+                    opp_deck_weighted=False,
+                    seed=7,
+                ),
+                raw_env_factory=lambda _cfg, decks: _MockRawCabtEnv(decks, max_steps=4),
+            )
+            for _ in range(15):
+                out = env_uniform.reset()
+                seen_uniform.append(str(out.info["opp_deck"]))
+            self.assertGreaterEqual(len(set(seen_uniform)), 2)
+
+        # Verify repository meta deck pool files on disk load cleanly
+        repo_root = Path(__file__).resolve().parents[1]
+        repo_default = load_deck_csv(repo_root / "decks/default_deck.csv")
+        self.assertEqual(len(repo_default), 60)
+        repo_pool_dir = repo_root / "decks/meta_pool"
+        manifest = json.loads((repo_pool_dir / "manifest.json").read_text(encoding="utf-8"))
+        csv_files = sorted(p.name for p in repo_pool_dir.glob("*.csv"))
+        self.assertEqual([entry["file"] for entry in manifest], csv_files)
+        self.assertGreaterEqual(len(csv_files), 10)
+        for fname in csv_files:
+            self.assertEqual(len(load_deck_csv(repo_pool_dir / fname)), 60)
+
 
 if __name__ == "__main__":
     unittest.main()

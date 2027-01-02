@@ -1,0 +1,261 @@
+[
+  {
+    "file": "meta_01.csv",
+    "count": 8565,
+    "winrate": 0.4884,
+    "mean_elo": 1313.37,
+    "max_elo": 1490.42
+  },
+  {
+    "file": "meta_02.csv",
+    "count": 5026,
+    "winrate": 0.4849,
+    "mean_elo": 1288.13,
+    "max_elo": 1418.64
+  },
+  {
+    "file": "meta_03.csv",
+    "count": 3170,
+    "winrate": 0.518,
+    "mean_elo": 1381.4,
+    "max_elo": 1488.83
+  },
+  {
+    "file": "meta_04.csv",
+    "count": 2952,
+    "winrate": 0.5647,
+    "mean_elo": 1357.27,
+    "max_elo": 1476.95
+  },
+  {
+    "file": "meta_05.csv",
+    "count": 2665,
+    "winrate": 0.4675,
+    "mean_elo": 1262.09,
+    "max_elo": 1387.79
+  },
+  {
+    "file": "meta_06.csv",
+    "count": 2624,
+    "winrate": 0.4646,
+    "mean_elo": 1331.65,
+    "max_elo": 1490.42
+  },
+  {
+    "file": "meta_07.csv",
+    "count": 2203,
+    "winrate": 0.5247,
+    "mean_elo": 1306.26,
+    "max_elo": 1404.09
+  },
+  {
+    "file": "meta_08.csv",
+    "count": 2166,
+    "winrate": 0.5014,
+    "mean_elo": 1328.57,
+    "max_elo": 1445.8
+  },
+  {
+    "file": "meta_09.csv",
+    "count": 1966,
+    "winrate": 0.5651,
+    "mean_elo": 1303.77,
+    "max_elo": 1398.49
+  },
+  {
+    "file": "meta_10.csv",
+    "count": 1546,
+    "winrate": 0.4955,
+    "mean_elo": 1293.88,
+    "max_elo": 1435.01
+  },
+  {
+    "file": "meta_11.csv",
+    "count": 1288,
+    "winrate": 0.4635,
+    "mean_elo": 1284.46,
+    "max_elo": 1401.9
+  },
+  {
+    "file": "meta_12.csv",
+    "count": 1221,
+    "winrate": 0.5004,
+    "mean_elo": 1251.41,
+    "max_elo": 1378.89
+  },
+  {
+    "file": "meta_13.csv",
+    "count": 924,
+    "winrate": 0.5444,
+    "mean_elo": 1282.58,
+    "max_elo": 1358.63
+  },
+  {
+    "file": "meta_14.csv",
+    "count": 691,
+    "winrate": 0.4978,
+    "mean_elo": 1258.89,
+    "max_elo": 1344.17
+  },
+  {
+    "file": "meta_15.csv",
+    "count": 681,
+    "winrate": 0.5242,
+    "mean_elo": 1257.47,
+    "max_elo": 1346.26
+  },
+  {
+    "file": "meta_16.csv",
+    "count": 671,
+    "winrate": 0.5052,
+    "mean_elo": 1270.11,
+    "max_elo": 1354.19
+  },
+  {
+    "file": "meta_17.csv",
+    "count": 585,
+    "winrate": 0.6274,
+    "mean_elo": 1315.0,
+    "max_elo": 1380.72
+  },
+  {
+    "file": "meta_18.csv",
+    "count": 575,
+    "winrate": 0.4887,
+    "mean_elo": 1272.7,
+    "max_elo": 1346.24
+  },
+  {
+    "file": "meta_19.csv",
+    "count": 524,
+    "winrate": 0.5076,
+    "mean_elo": 1239.48,
+    "max_elo": 1308.82
+  },
+  {
+    "file": "meta_20.csv",
+    "count": 516,
+    "winrate": 0.5019,
+    "mean_elo": 1313.63,
+    "max_elo": 1477.52
+  },
+  {
+    "file": "meta_21.csv",
+    "count": 404,
+    "winrate": 0.505,
+    "mean_elo": 1243.58,
+    "max_elo": 1302.95
+  },
+  {
+    "file": "meta_22.csv",
+    "count": 302,
+    "winrate": 0.3709,
+    "mean_elo": 1241.8,
+    "max_elo": 1295.76
+  },
+  {
+    "file": "meta_23.csv",
+    "count": 257,
+    "winrate": 0.3969,
+    "mean_elo": 1235.11,
+    "max_elo": 1320.46
+  },
+  {
+    "file": "meta_24.csv",
+    "count": 257,
+    "winrate": 0.537,
+    "mean_elo": 1230.42,
+    "max_elo": 1290.03
+  },
+  {
+    "file": "meta_25.csv",
+    "count": 252,
+    "winrate": 0.3492,
+    "mean_elo": 1228.61,
+    "max_elo": 1273.14
+  },
+  {
+    "file": "meta_26.csv",
+    "count": 251,
+    "winrate": 0.4821,
+    "mean_elo": 1242.8,
+    "max_elo": 1299.3
+  },
+  {
+    "file": "meta_27.csv",
+    "count": 223,
+    "winrate": 0.435,
+    "mean_elo": 1231.05,
+    "max_elo": 1270.22
+  },
+  {
+    "file": "meta_28.csv",
+    "count": 186,
+    "winrate": 0.5645,
+    "mean_elo": 1255.77,
+    "max_elo": 1303.15
+  },
+  {
+    "file": "meta_29.csv",
+    "count": 174,
+    "winrate": 0.3621,
+    "mean_elo": 1235.92,
+    "max_elo": 1284.05
+  },
+  {
+    "file": "meta_30.csv",
+    "count": 169,
+    "winrate": 0.432,
+    "mean_elo": 1231.0,
+    "max_elo": 1293.32
+  },
+  {
+    "file": "meta_31.csv",
+    "count": 137,
+    "winrate": 0.4161,
+    "mean_elo": 1230.13,
+    "max_elo": 1280.66
+  },
+  {
+    "file": "meta_32.csv",
+    "count": 116,
+    "winrate": 0.4655,
+    "mean_elo": 1220.75,
+    "max_elo": 1272.37
+  },
+  {
+    "file": "meta_33.csv",
+    "count": 106,
+    "winrate": 0.4906,
+    "mean_elo": 1230.8,
+    "max_elo": 1275.29
+  },
+  {
+    "file": "meta_34.csv",
+    "count": 52,
+    "winrate": 0.2692,
+    "mean_elo": 1225.23,
+    "max_elo": 1253.08
+  },
+  {
+    "file": "meta_35.csv",
+    "count": 44,
+    "winrate": 0.4091,
+    "mean_elo": 1232.52,
+    "max_elo": 1260.33
+  },
+  {
+    "file": "meta_36.csv",
+    "count": 40,
+    "winrate": 0.45,
+    "mean_elo": 1238.73,
+    "max_elo": 1309.51
+  },
+  {
+    "file": "meta_37.csv",
+    "count": 40,
+    "winrate": 0.4,
+    "mean_elo": 1221.57,
+    "max_elo": 1252.31
+  }
+]

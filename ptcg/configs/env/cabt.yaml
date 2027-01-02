@@ -2,4 +2,8 @@
 env_name: cabt
 max_options: 64
 deck_paths: null
+self_deck_path: decks/default_deck.csv
+opp_deck_pool_dir: decks/meta_pool
+opp_deck_weighted: true
+seed: ${seed}
 debug: false

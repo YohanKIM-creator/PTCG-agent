@@ -61,6 +61,7 @@ _DEFAULT_CHECKPOINT_CANDIDATES: tuple[str, ...] = (
 _DEFAULT_DECK_CANDIDATES: tuple[str, ...] = (
     "deck.csv",
     "deck.txt",
+    "decks/default_deck.csv",
     "data/deck.csv",
 )
 
