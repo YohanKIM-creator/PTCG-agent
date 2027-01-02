@@ -421,6 +421,7 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
                     d_ff_option=64,
                     num_option_layers=1,
                     num_priv_layers=1,
+                    dropout_rate=0.1,
                 )
             )
             ppo_cfg = PPOTrainerConfig(
@@ -471,6 +472,7 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
                     d_ff_option=64,
                     num_option_layers=1,
                     num_priv_layers=1,
+                    dropout_rate=0.1,
                 )
             )
             step0 = env.reset()
@@ -544,7 +546,9 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
             pre_priv = jax.tree_util.tree_map(np.asarray, trainer.state.params["priv_critic"])
 
             # 2. Warmup update updates critics, freezes backbone/policy bit-for-bit, skips league add
-            trainer.fit()
+            summary = trainer.fit()
+            self.assertLess(abs(summary["last_metrics"]["approx_kl"]), 1e-5)
+            self.assertEqual(summary["last_metrics"]["clip_frac"], 0.0)
             for a, b in zip(
                 jax.tree_util.tree_leaves(trainer.state.params["ent_block_0"]),
                 jax.tree_util.tree_leaves(bc_params["ent_block_0"]),
@@ -637,6 +641,7 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
                     d_ff_option=64,
                     num_option_layers=1,
                     num_priv_layers=1,
+                    dropout_rate=0.1,
                 )
             )
             trainer = BCTrainer(
@@ -752,6 +757,25 @@ class TestTrainerEnvLoggerUtils(unittest.TestCase):
         self.assertGreaterEqual(len(csv_files), 10)
         for fname in csv_files:
             self.assertEqual(len(load_deck_csv(repo_pool_dir / fname)), 60)
+
+    def test_cabt_env_zero_sum_terminal_reward_normalization(self) -> None:
+        class _AsymmetricRewardEnv(_MockRawCabtEnv):
+            def step(self, actions: list[list[int]]) -> list[dict]:
+                self.step_count += 1
+                self.done = True
+                return [
+                    {"status": "DONE", "reward": 1.0, "observation": self._obs_for(0)},
+                    {"status": "DONE", "reward": 0.0, "observation": self._obs_for(1)},
+                ]
+
+        env = CabtEnv(
+            CabtEnvConfig(max_options=8),
+            raw_env_factory=lambda _cfg, decks: _AsymmetricRewardEnv(decks, max_steps=1),
+        )
+        env.reset(decks=self.decks)
+        step_out = env.step([0])
+        self.assertTrue(step_out.done)
+        self.assertEqual(step_out.rewards, (1.0, -1.0))
 
 
 if __name__ == "__main__":

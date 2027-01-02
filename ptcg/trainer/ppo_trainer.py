@@ -320,7 +320,7 @@ class PPOTrainer:
             mb: dict[str, Any],
             critic_only: bool = False,
         ) -> tuple[PPOTrainState, dict[str, jax.Array]]:
-            step_rng, next_rng = jax.random.split(state.dropout_rng)
+            next_rng = state.dropout_rng
             obs = mb["obs"]
             options = mb["options"]
             opt_mask = options["option_mask"]
@@ -332,15 +332,15 @@ class PPOTrainer:
                         "action_indices": mb["actions"],
                         "action_lens": mb["action_lens"],
                     }
+                    # Keep deterministic=True to match _act_fn and prevent dropout ratio noise
                     out = state.apply_fn(
                         {"params": p},
                         obs,
                         options,
                         action_targets=targets,
                         privileged=mb.get("privileged"),
-                        deterministic=False,
+                        deterministic=True,
                         run_training_heads=True,
-                        rngs={"dropout": step_rng},
                     )
                     if "ar_logits" in out:
                         new_lp = -_compute_ar_policy_loss(out["ar_logits"], obs, options, targets)
@@ -354,8 +354,7 @@ class PPOTrainer:
                         {"params": p},
                         obs,
                         options,
-                        deterministic=False,
-                        rngs={"dropout": step_rng},
+                        deterministic=True,
                     )
                     sl = jnp.where(safe_mask, out["raw_logits"], -1e9)
                     new_lp = jax.nn.log_softmax(sl, axis=-1)[
@@ -659,6 +658,20 @@ class PPOTrainer:
                 "league_size": float(len(self.league)),
             }
             self.exp_logger.log_metrics(last_metrics, step=update, prefix="ppo")
+            logger.info(
+                "upd=%d/%d (%s) rds=%.0f p0_wr=%.2f ret=%+.3f v_loss=%.4f kl_bc=%.4f app_kl=%.4f clip=%.3f ent=%.3f",
+                update,
+                self.cfg.num_updates,
+                "warmup" if critic_only else "ppo",
+                last_metrics["rounds_finished"],
+                last_metrics["p0_winrate"],
+                last_metrics["mean_return"],
+                last_metrics["value_loss"],
+                last_metrics["kl_bc"],
+                last_metrics["approx_kl"],
+                last_metrics["clip_frac"],
+                last_metrics["entropy"],
+            )
 
             if (not critic_only) and (update % self.cfg.league_snapshot_interval == 0):
                 self.league.add(self.state.params)
